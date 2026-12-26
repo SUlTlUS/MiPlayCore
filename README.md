@@ -8,7 +8,7 @@
 ![Dependencies](https://img.shields.io/badge/Dependencies-Zero-2EA44F?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-OS--Agnostic-0078D4?style=flat-square)
 ![ABI](https://img.shields.io/badge/ABI-Rust%20%2B%20C%20ABI-555555?style=flat-square)
-![License](https://img.shields.io/badge/License-MITNC--1.1-lightgrey?style=flat-square)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)
 
 [简介](#简介) · [设计原则](#设计原则) · [能力状态与验证](#能力状态与验证) · [构建与测试](#构建与测试) · [生态项目](#miplay-生态项目)
 
@@ -77,4 +77,4 @@ cargo build --release
 
 ## 许可证
 
-本项目基于 [MITNC-1.1（MIT + No Capture License）](LICENSE) 发布。请注意该许可证属于源码可用许可证（Source-Available），包含特定排除与限制条款，使用前请查阅完整许可文本。
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源发布。
