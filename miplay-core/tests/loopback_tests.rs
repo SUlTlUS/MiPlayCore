@@ -1952,3 +1952,165 @@ fn nearby_ble_mibeacon_uwb_pointing_and_p2p_handoff_state_machine() {
     assert_eq!(port, 5_000);
     assert_eq!(sm.state(), &P2pHandoffState::P2pConnected { go_ip, control_port: port });
 }
+
+#[test]
+fn rtsp_ready_handles_pause_play_triggers_and_receiver_requests() {
+    use miplay_core::rtsp::{RtspPhase, WfdSourceRtspSession};
+    let mut rtsp = WfdSourceRtspSession::new(
+        Ipv4Addr::LOCALHOST,
+        12345,
+        "87654321",
+        false,
+        AudioCodecPreference::AacOnly,
+        true,
+    );
+    let _ = rtsp.start();
+    let m3_body = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+    let m3_resp = format!(
+        "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+        m3_body.len(),
+        m3_body
+    );
+    let inbound = [
+        "RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",
+        "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n",
+        m3_resp.as_str(),
+        "RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n",
+        "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n",
+        "SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n",
+        "PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: 87654321\r\n\r\n",
+        "RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n",
+    ];
+    for raw in inbound {
+        let (msg, _) = RtspMessage::try_decode(raw.as_bytes()).unwrap();
+        let t = rtsp.process_inbound(&msg, 0);
+        assert!(t.accepted, "failed on: {}", raw);
+    }
+    assert_eq!(rtsp.phase(), RtspPhase::Ready);
+
+    // Trigger PAUSE
+    let pause_t = rtsp.prepare_trigger_pause();
+    assert!(pause_t.accepted);
+    let pause_req = std::str::from_utf8(&pause_t.outbound[0]).unwrap();
+    assert!(pause_req.starts_with("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n"));
+    assert!(pause_req.ends_with("wfd_trigger_method: PAUSE\r\n"));
+
+    // Receiver replies 200 OK asynchronously and sends PAUSE request back
+    let (async_ok, _) = RtspMessage::try_decode(b"RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n").unwrap();
+    assert!(rtsp.process_inbound(&async_ok, 0).accepted);
+    let (rx_pause, _) = RtspMessage::try_decode(
+        b"PAUSE rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 4\r\nSession: 87654321\r\n\r\n",
+    )
+    .unwrap();
+    let rx_pause_t = rtsp.process_inbound(&rx_pause, 0);
+    assert!(rx_pause_t.accepted);
+    let rx_pause_resp = std::str::from_utf8(&rx_pause_t.outbound[0]).unwrap();
+    assert!(rx_pause_resp.starts_with("RTSP/1.0 200 OK\r\n"));
+    assert!(rx_pause_resp.contains("CSeq: 4\r\n"));
+    assert!(rx_pause_resp.contains("Session: 87654321;timeout=60\r\n"));
+
+    // Trigger PLAY with explicit time offset
+    let play_t = rtsp.prepare_trigger_play(Some(123456));
+    assert!(play_t.accepted);
+    let play_req = std::str::from_utf8(&play_t.outbound[0]).unwrap();
+    assert!(play_req.starts_with("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n"));
+    assert!(play_req.ends_with("wfd_trigger_method: PLAY\r\nwfd_timeoffset: 123456\r\n"));
+
+    // Trigger PLAY without time offset
+    let play_no_off = rtsp.prepare_trigger_play(None);
+    assert!(play_no_off.accepted);
+    let play_no_off_req = std::str::from_utf8(&play_no_off.outbound[0]).unwrap();
+    assert!(play_no_off_req.ends_with("wfd_trigger_method: PLAY\r\n"));
+    assert!(!play_no_off_req.contains("wfd_timeoffset"));
+
+    // Receiver sends PLAY request back -> reply 200 OK with Range: npt=now-
+    let (rx_play, _) = RtspMessage::try_decode(
+        b"PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 5\r\nSession: 87654321\r\n\r\n",
+    )
+    .unwrap();
+    let rx_play_t = rtsp.process_inbound(&rx_play, 0);
+    assert!(rx_play_t.accepted);
+    let rx_play_resp = std::str::from_utf8(&rx_play_t.outbound[0]).unwrap();
+    assert!(rx_play_resp.starts_with("RTSP/1.0 200 OK\r\n"));
+    assert!(rx_play_resp.contains("CSeq: 5\r\n"));
+    assert!(rx_play_resp.contains("Range: npt=now-\r\n"));
+}
+
+#[test]
+fn engine_pause_sends_rtsp_pause_trigger_and_stops_au_rtp_counters() {
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        0,
+    );
+    engine.start(0).unwrap();
+    let rtsp_port = engine.control_port();
+
+    let rx = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (mut sock, mut buf, _) = run_virtual_receiver_handshake(rtsp_port, m3);
+        let _ = read_exact_interleaved_rtp(&mut sock, &mut buf);
+
+        // Drain interleaved RTP until we see the RTSP SET_PARAMETER PAUSE trigger
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut saw_pause = false;
+        let mut saw_play = false;
+        let mut tmp = [0u8; 4096];
+        let mut raw = buf;
+        while !(saw_pause && saw_play) {
+            let n = sock.read(&mut tmp).unwrap();
+            assert!(n > 0, "receiver socket closed before seeing PAUSE/PLAY");
+            raw.extend_from_slice(&tmp[..n]);
+            while !raw.is_empty() {
+                if raw[0] == b'$' {
+                    if raw.len() < 4 {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+                    if raw.len() < 4 + len {
+                        break;
+                    }
+                    raw.drain(..4 + len);
+                } else if let Some((msg, consumed)) = RtspMessage::try_decode(&raw) {
+                    raw.drain(..consumed);
+                    let body = String::from_utf8_lossy(&msg.body);
+                    if msg.start_line.starts_with("SET_PARAMETER ") {
+                        if body.contains("wfd_trigger_method: PAUSE") {
+                            saw_pause = true;
+                        } else if body.contains("wfd_trigger_method: PLAY") {
+                            saw_play = true;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(saw_pause);
+        assert!(saw_play);
+    });
+
+    wait_until_streaming(&engine);
+    let pcm = [0u8; 1920];
+    engine.push_pcm16(&pcm, 48_000, 0).unwrap();
+    let before = engine.stats();
+    assert!(before.access_units >= 1);
+    assert!(before.rtp_frames >= 1);
+
+    engine.pause().unwrap();
+    engine.push_pcm16(&pcm, 48_000, 10_000).unwrap();
+    engine.push_pcm16(&pcm, 48_000, 20_000).unwrap();
+    let while_paused = engine.stats();
+    assert_eq!(while_paused.access_units, before.access_units);
+    assert_eq!(while_paused.rtp_frames, before.rtp_frames);
+
+    engine.resume().unwrap();
+    engine.push_pcm16(&pcm, 48_000, 30_000).unwrap();
+    let after = engine.stats();
+    assert!(after.access_units > before.access_units);
+    assert!(after.rtp_frames > before.rtp_frames);
+
+    rx.join().unwrap();
+    engine.stop();
+}

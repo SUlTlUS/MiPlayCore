@@ -87,6 +87,8 @@ struct SharedState {
     host_supports_aac_eld: AtomicBool,
     media_encrypted: AtomicU32,
     recommended_buffer_ms: AtomicU32,
+    paused: AtomicBool,
+    last_pts_us: AtomicU64,
 }
 
 pub struct MiPlayStreamEngine {
@@ -149,6 +151,8 @@ impl MiPlayStreamEngine {
                 host_supports_aac_eld: AtomicBool::new(false),
                 media_encrypted: AtomicU32::new(0),
                 recommended_buffer_ms: AtomicU32::new(40),
+                paused: AtomicBool::new(false),
+                last_pts_us: AtomicU64::new(0),
             }),
             control_thread: None,
             timer_thread: None,
@@ -412,6 +416,10 @@ impl MiPlayStreamEngine {
             );
             return Err("engine not streaming");
         }
+        if self.shared.paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.shared.last_pts_us.store(pts_us, Ordering::Release);
         let pts_90khz = (pts_us.saturating_mul(9)) / 100;
         let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
         let (pcr_opt, pcr_ext) = if should_include_program_tables(au_idx) {
@@ -467,9 +475,13 @@ impl MiPlayStreamEngine {
             );
             return Err("engine not streaming");
         }
+        if self.shared.paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if aac_eld_au.is_empty() {
             return Err("AAC-ELD access unit must not be empty");
         }
+        self.shared.last_pts_us.store(pts_us, Ordering::Release);
         let pts_90khz = (pts_us.saturating_mul(9)) / 100;
         let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
         let (pcr_opt, pcr_ext) = if should_include_program_tables(au_idx) {
@@ -516,6 +528,9 @@ impl MiPlayStreamEngine {
             );
             return Err("engine not streaming");
         }
+        if self.shared.paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if pcm16_le.is_empty() || (pcm16_le.len() % 4) != 0 {
             set_last_error(
                 &self.shared,
@@ -523,6 +538,7 @@ impl MiPlayStreamEngine {
             );
             return Err("LPCM input must contain complete stereo 16-bit frames");
         }
+        self.shared.last_pts_us.store(pts_us, Ordering::Release);
         if self.shared.use_v2.load(Ordering::Acquire) != 0 {
             return self.push_xiaomi_v2_lpcm(pcm16_le, sample_rate, pts_us);
         }
@@ -786,25 +802,131 @@ impl MiPlayStreamEngine {
     }
 
     pub fn pause(&self) -> Result<(), String> {
-        self.control_client
-            .as_ref()
-            .ok_or_else(|| "control client not connected".to_string())
-            .and_then(|c| c.pause())
-            .map_err(|e| {
-                set_last_error(&self.shared, &e);
-                e
-            })
+        self.shared.paused.store(true, Ordering::Release);
+        let mut rtsp_sent = false;
+        let mut last_err: Option<String> = None;
+
+        let rtsp_outbound = {
+            if let Ok(mut slot) = self.shared.rtsp_session.lock() {
+                if let Some(rtsp) = slot.as_mut() {
+                    if rtsp.phase() == RtspPhase::Ready {
+                        let t = rtsp.prepare_trigger_pause();
+                        if t.accepted {
+                            Some(t.outbound)
+                        } else {
+                            last_err = Some(t.note);
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                last_err = Some("rtsp session lock poisoned".to_string());
+                None
+            }
+        };
+        if let Some(msgs) = rtsp_outbound {
+            let mut ok = true;
+            for msg in msgs {
+                if !write_all_locked(&self.shared, &msg) {
+                    ok = false;
+                    last_err = Some("failed to write RTSP PAUSE trigger".to_string());
+                    break;
+                }
+            }
+            rtsp_sent = ok;
+        }
+
+        let ctrl_ok = match self.control_client.as_ref() {
+            Some(c) => match c.pause() {
+                Ok(()) => true,
+                Err(e) => {
+                    last_err = Some(e);
+                    false
+                }
+            },
+            None => false,
+        };
+
+        if rtsp_sent || ctrl_ok {
+            Ok(())
+        } else {
+            let e = last_err.unwrap_or_else(|| "control client not connected".to_string());
+            set_last_error(&self.shared, &e);
+            Err(e)
+        }
     }
 
     pub fn resume(&self) -> Result<(), String> {
-        self.control_client
-            .as_ref()
-            .ok_or_else(|| "control client not connected".to_string())
-            .and_then(|c| c.resume())
-            .map_err(|e| {
-                set_last_error(&self.shared, &e);
-                e
-            })
+        let mut rtsp_sent = false;
+        let mut last_err: Option<String> = None;
+
+        let resume_offset = {
+            let initial_offset = self.initial_time_offset_us;
+            let last_pts = self.shared.last_pts_us.load(Ordering::Acquire);
+            if initial_offset > 0 && initial_offset < 60_000_000 {
+                Some(monotonic_us().saturating_add(initial_offset).saturating_sub(last_pts))
+            } else {
+                None
+            }
+        };
+
+        let rtsp_outbound = {
+            if let Ok(mut slot) = self.shared.rtsp_session.lock() {
+                if let Some(rtsp) = slot.as_mut() {
+                    if rtsp.phase() == RtspPhase::Ready {
+                        let t = rtsp.prepare_trigger_play(resume_offset);
+                        if t.accepted {
+                            Some(t.outbound)
+                        } else {
+                            last_err = Some(t.note);
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                last_err = Some("rtsp session lock poisoned".to_string());
+                None
+            }
+        };
+        if let Some(msgs) = rtsp_outbound {
+            let mut ok = true;
+            for msg in msgs {
+                if !write_all_locked(&self.shared, &msg) {
+                    ok = false;
+                    last_err = Some("failed to write RTSP PLAY trigger".to_string());
+                    break;
+                }
+            }
+            rtsp_sent = ok;
+        }
+
+        let ctrl_ok = match self.control_client.as_ref() {
+            Some(c) => match c.resume() {
+                Ok(()) => true,
+                Err(e) => {
+                    last_err = Some(e);
+                    false
+                }
+            },
+            None => false,
+        };
+
+        if rtsp_sent || ctrl_ok {
+            self.shared.paused.store(false, Ordering::Release);
+            Ok(())
+        } else {
+            let e = last_err.unwrap_or_else(|| "control client not connected".to_string());
+            set_last_error(&self.shared, &e);
+            Err(e)
+        }
     }
 
     pub fn set_volume(&self, volume: u32) -> Result<(), String> {

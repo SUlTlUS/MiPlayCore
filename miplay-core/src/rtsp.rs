@@ -436,6 +436,32 @@ impl WfdSourceRtspSession {
         self.accept(vec![], "runtime TIME_OFFSET sent")
     }
 
+    pub fn prepare_trigger_pause(&mut self) -> RtspTransition {
+        if self.phase != RtspPhase::Ready {
+            return self.reject("PAUSE trigger requires Ready phase");
+        }
+        let cseq = self.next_runtime_cseq;
+        self.next_runtime_cseq += 1;
+        let msg = encode_params_request("SET_PARAMETER", cseq, b"wfd_trigger_method: PAUSE\r\n");
+        self.accept(vec![msg], "prepared PAUSE trigger")
+    }
+
+    pub fn prepare_trigger_play(&mut self, time_offset_us: Option<u64>) -> RtspTransition {
+        if self.phase != RtspPhase::Ready {
+            return self.reject("PLAY trigger requires Ready phase");
+        }
+        let cseq = self.next_runtime_cseq;
+        self.next_runtime_cseq += 1;
+        let body = if let Some(offset) = time_offset_us {
+            self.time_offset_us = Some(offset);
+            format!("wfd_trigger_method: PLAY\r\nwfd_timeoffset: {}\r\n", offset)
+        } else {
+            "wfd_trigger_method: PLAY\r\n".to_string()
+        };
+        let msg = encode_params_request("SET_PARAMETER", cseq, body.as_bytes());
+        self.accept(vec![msg], "prepared PLAY trigger")
+    }
+
     pub fn encode_runtime_time_offset(&mut self, offset_us: u64) -> Vec<u8> {
         let cseq = self.next_runtime_cseq;
         self.next_runtime_cseq += 1;
@@ -697,6 +723,8 @@ impl WfdSourceRtspSession {
                 self.accept(vec![], "VIDEO_LATENCY observed")
             }
             "SET_PARAMETER" => self.accept(vec![encode_simple_ok(cseq, &self.session_id)], "SET_PARAMETER ack"),
+            "PAUSE" => self.accept(vec![encode_simple_ok(cseq, &self.session_id)], "PAUSE ack"),
+            "PLAY" => self.accept(vec![encode_play_ok(cseq, &self.session_id)], "PLAY ack"),
             _ => self.accept(vec![], "ignored ready-state request"),
         }
     }
@@ -817,6 +845,20 @@ fn encode_simple_ok(cseq: u32, session_id: &str) -> Vec<u8> {
             ("CSeq", cseq.to_string(), true),
             ("Session", format!("{};timeout=60", session_id), true),
             ("Content-Length", "0".to_string(), true),
+        ],
+        b"",
+    )
+}
+
+fn encode_play_ok(cseq: u32, session_id: &str) -> Vec<u8> {
+    RtspMessage::encode(
+        "RTSP/1.0 200 OK",
+        &[
+            ("Date", current_utc_date(), true),
+            ("Server", String::new(), true),
+            ("CSeq", cseq.to_string(), true),
+            ("Session", format!("{};timeout=60", session_id), true),
+            ("Range", "npt=now-".to_string(), true),
         ],
         b"",
     )
