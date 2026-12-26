@@ -360,6 +360,7 @@ fn is_queued_response_command(command: u16) -> bool {
 }
 
 struct ControlShared {
+    peer_addr: SocketAddrV4,
     stop: AtomicBool,
     paused: AtomicBool,
     has_volume: AtomicBool,
@@ -373,25 +374,65 @@ struct ControlShared {
 }
 
 impl ControlShared {
-    fn send_command(&self, command: u16, payload: &[u8]) -> Result<u16, String> {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        // Lock `stream` BEFORE `safety_cipher` so wire transmission order always
-        // matches the rolling AES-128-CBC encrypt IV chain.
-        let mut slot = self.stream.lock().map_err(|_| "control stream lock poisoned".to_string())?;
-        let stream = slot.as_mut().ok_or_else(|| "control channel is closed".to_string())?;
+    fn write_frame(
+        &self,
+        stream: &mut TcpStream,
+        command: u16,
+        seq: u16,
+        payload: &[u8],
+    ) -> Result<(), std::io::Error> {
         let encrypted_payload = if is_clear_handshake_command(command) {
             None
         } else {
             let mut cipher_slot = self
                 .safety_cipher
                 .lock()
-                .map_err(|_| "safety cipher lock poisoned".to_string())?;
+                .map_err(|_| std::io::Error::new(ErrorKind::Other, "safety cipher lock poisoned"))?;
             cipher_slot.as_mut().map(|c| c.encrypt_v1(payload))
         };
         let wire_payload = encrypted_payload.as_deref().unwrap_or(payload);
-        let frame = CommandFrame::encode(command, seq, wire_payload).map_err(|e| e.to_string())?;
-        stream.write_all(&frame).map_err(|e| format!("control write failed: {}", e))?;
-        stream.flush().map_err(|e| format!("control flush failed: {}", e))?;
+        let frame = CommandFrame::encode(command, seq, wire_payload)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e.to_string()))?;
+        stream.write_all(&frame)?;
+        stream.flush()
+    }
+
+    fn reconnect_stream(&self) -> Result<TcpStream, String> {
+        let stream = TcpStream::connect_timeout(&self.peer_addr.into(), Duration::from_secs(3))
+            .map_err(|e| format!("failed to reconnect MiPlay control {}: {}", self.peer_addr, e))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        Ok(stream)
+    }
+
+    fn send_command(&self, command: u16, payload: &[u8]) -> Result<u16, String> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        // Lock `stream` BEFORE `safety_cipher` so wire transmission order always
+        // matches the rolling AES-128-CBC encrypt IV chain.
+        let mut slot = self.stream.lock().map_err(|_| "control stream lock poisoned".to_string())?;
+        if let Some(stream) = slot.as_mut() {
+            match self.write_frame(stream, command, seq, payload) {
+                Ok(()) => return Ok(seq),
+                Err(e) if self.stop.load(Ordering::Acquire) => {
+                    return Err(format!("control write failed: {}", e));
+                }
+                Err(_) => {
+                    // Fall through to reconnect once if the receiver closed port 5000.
+                }
+            }
+        } else if self.stop.load(Ordering::Acquire) {
+            return Err("control channel is closed".to_string());
+        }
+
+        let mut new_stream = self.reconnect_stream()?;
+        // A freshly reconnected plaintext TCP control socket must not inherit stale cipher state.
+        if let Ok(mut cipher_slot) = self.safety_cipher.lock() {
+            *cipher_slot = None;
+        }
+        self.write_frame(&mut new_stream, command, seq, payload)
+            .map_err(|e| format!("control write failed after reconnect: {}", e))?;
+        *slot = Some(new_stream);
         Ok(seq)
     }
 
@@ -449,6 +490,7 @@ impl MiPlayControlClient {
 
         let mut reader = stream.try_clone().map_err(|e| format!("control clone failed: {}", e))?;
         let shared = Arc::new(ControlShared {
+            peer_addr: addr,
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             has_volume: AtomicBool::new(false),

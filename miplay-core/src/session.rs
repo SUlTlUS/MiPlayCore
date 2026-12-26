@@ -788,22 +788,34 @@ impl MiPlayStreamEngine {
     pub fn pause(&self) -> Result<(), String> {
         self.control_client
             .as_ref()
-            .ok_or_else(|| "control client not connected".to_string())?
-            .pause()
+            .ok_or_else(|| "control client not connected".to_string())
+            .and_then(|c| c.pause())
+            .map_err(|e| {
+                set_last_error(&self.shared, &e);
+                e
+            })
     }
 
     pub fn resume(&self) -> Result<(), String> {
         self.control_client
             .as_ref()
-            .ok_or_else(|| "control client not connected".to_string())?
-            .resume()
+            .ok_or_else(|| "control client not connected".to_string())
+            .and_then(|c| c.resume())
+            .map_err(|e| {
+                set_last_error(&self.shared, &e);
+                e
+            })
     }
 
     pub fn set_volume(&self, volume: u32) -> Result<(), String> {
         self.control_client
             .as_ref()
-            .ok_or_else(|| "control client not connected".to_string())?
-            .set_volume(volume)
+            .ok_or_else(|| "control client not connected".to_string())
+            .and_then(|c| c.set_volume(volume))
+            .map_err(|e| {
+                set_last_error(&self.shared, &e);
+                e
+            })
     }
 
     pub fn set_media_info(&self, source_name: &str, volume: u32) -> Result<(), String> {
