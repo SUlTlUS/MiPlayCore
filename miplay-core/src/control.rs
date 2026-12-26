@@ -341,6 +341,7 @@ fn json_escape(s: &str) -> String {
 }
 
 const MAX_INBOX_FRAMES: usize = 64;
+const RESUME_REPEAT_DELAY: Duration = Duration::from_millis(30);
 
 fn is_queued_response_command(command: u16) -> bool {
     matches!(
@@ -515,6 +516,9 @@ impl MiPlayControlClient {
                                 }
                                 CMD_NOTIFY => {
                                     shared_rx.notify_count.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(paused) = decode_notify_paused_state(&frame.payload) {
+                                        shared_rx.paused.store(paused, Ordering::Release);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -818,6 +822,8 @@ impl MiPlayControlClient {
 
     pub fn resume(&self) -> Result<(), String> {
         self.shared.send_command(CMD_RESUME, &[])?;
+        thread::sleep(RESUME_REPEAT_DELAY);
+        self.shared.send_command(CMD_RESUME, &[])?;
         self.shared.paused.store(false, Ordering::Release);
         Ok(())
     }
@@ -865,5 +871,28 @@ impl MiPlayControlClient {
 impl Drop for MiPlayControlClient {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn decode_notify_paused_state(payload: &[u8]) -> Option<bool> {
+    if payload.is_empty() {
+        return None;
+    }
+    let label_len = payload[0] as usize;
+    if label_len == 0 || payload.len() < label_len + 3 {
+        return None;
+    }
+    let label = std::str::from_utf8(&payload[1..1 + label_len]).ok()?;
+    if label != "state" {
+        return None;
+    }
+    let type_offset = 1 + label_len;
+    if payload[type_offset] != 0x03 {
+        return None;
+    }
+    match payload[type_offset + 1] {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
     }
 }

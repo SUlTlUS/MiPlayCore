@@ -318,10 +318,10 @@ fn loopback_full_control_channel_rtsp_and_v2_lpcm_media() {
         let rtp = read_exact_interleaved_rtp(&mut rtsp_sock, &mut rbuf);
         assert_eq!(rtp[12 + 188 + 5 + 12], LPCM_STREAM_TYPE);
 
-        // Read Pause, Resume, SetVolume, CloseDevice
+        // Read Pause, Resume (sent twice 30ms apart for LX06 firmware), SetVolume, CloseDevice
         let mut late_cmds = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while late_cmds.len() < 4 && Instant::now() < deadline {
+        while late_cmds.len() < 5 && Instant::now() < deadline {
             if let Ok(n) = ctrl_sock.read(&mut tmp) {
                 if n == 0 { break; }
                 cbuf.extend_from_slice(&tmp[..n]);
@@ -331,7 +331,7 @@ fn loopback_full_control_channel_rtsp_and_v2_lpcm_media() {
                 }
             }
         }
-        assert_eq!(late_cmds, vec![CMD_PAUSE, CMD_RESUME, CMD_SET_VOLUME, CMD_CLOSE_DEVICE]);
+        assert_eq!(late_cmds, vec![CMD_PAUSE, CMD_RESUME, CMD_RESUME, CMD_SET_VOLUME, CMD_CLOSE_DEVICE]);
     });
 
     let mut engine = MiPlayStreamEngine::new(
