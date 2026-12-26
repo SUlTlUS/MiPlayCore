@@ -721,6 +721,23 @@ impl MiPlayStreamEngine {
         }
         let client = MiPlayControlClient::connect(receiver_addr, control_port)?;
         client.send_bootstrap_and_open(self.bind_addr, self.control_port)?;
+        let retry_send = client.spawn_open_retry_sender(self.bind_addr, self.control_port);
+        let shared_retry = Arc::clone(&self.shared);
+        thread::spawn(move || {
+            for _ in 0..100 {
+                if shared_retry.stop.load(Ordering::Acquire)
+                    || shared_retry.state.load(Ordering::Acquire) != EngineState::Listening as u8
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !shared_retry.stop.load(Ordering::Acquire)
+                && shared_retry.state.load(Ordering::Acquire) == EngineState::Listening as u8
+            {
+                retry_send();
+            }
+        });
         self.control_client = Some(client);
         Ok(())
     }

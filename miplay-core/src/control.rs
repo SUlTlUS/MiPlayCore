@@ -567,6 +567,38 @@ impl MiPlayControlClient {
         Ok(())
     }
 
+    pub(crate) fn spawn_open_retry_sender(
+        &self,
+        sender_ipv4: Ipv4Addr,
+        rtsp_port: u16,
+    ) -> impl FnOnce() + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = shared.send_command(CMD_CLOSE_DEVICE, &[]);
+            thread::sleep(Duration::from_millis(250));
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = shared.send_command(CMD_NATIVE_SOURCE_VERSION, NATIVE_SOURCE_VERSION_PAYLOAD);
+            let play_source = encode_set_play_source_payload("dlnacast", "", "");
+            let _ = shared.send_command(CMD_SET_PLAY_SOURCE, &play_source);
+            let media_info = encode_set_media_info_payload(
+                DEFAULT_MEDIA_ARTIST,
+                "",
+                DEFAULT_MEDIA_TITLE,
+                0,
+                DEFAULT_SOURCE_NAME,
+                24,
+            );
+            let _ = shared.send_command(CMD_SET_MEDIA_INFO, &media_info);
+            let open = encode_open_device_payload(sender_ipv4, rtsp_port, 1);
+            let _ = shared.send_command(CMD_OPEN_DEVICE, &open);
+        }
+    }
+
     pub fn send_set_media_info(&self, source_name: &str, volume: u32) -> Result<(), String> {
         self.send_media_metadata(DEFAULT_MEDIA_ARTIST, "", DEFAULT_MEDIA_TITLE, 0, source_name, volume)
     }
