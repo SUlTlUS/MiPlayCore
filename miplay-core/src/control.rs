@@ -393,16 +393,14 @@ impl ControlShared {
         let wire_payload = encrypted_payload.as_deref().unwrap_or(payload);
         let frame = CommandFrame::encode(command, seq, wire_payload)
             .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e.to_string()))?;
-        stream.write_all(&frame)?;
-        stream.flush()
+        write_all_nonblocking(stream, &frame, Duration::from_secs(5))
     }
 
     fn reconnect_stream(&self) -> Result<TcpStream, String> {
         let stream = TcpStream::connect_timeout(&self.peer_addr.into(), Duration::from_secs(3))
             .map_err(|e| format!("failed to reconnect MiPlay control {}: {}", self.peer_addr, e))?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_nonblocking(true);
         Ok(stream)
     }
 
@@ -479,16 +477,37 @@ pub struct MiPlayControlClient {
     heartbeat_thread: Option<JoinHandle<()>>,
 }
 
+fn write_all_nonblocking(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "stream closed")),
+            Ok(n) => data = &data[n..],
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "TCP write timed out"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl MiPlayControlClient {
     pub fn connect(receiver_addr: Ipv4Addr, control_port: u16) -> Result<Self, String> {
         let addr = SocketAddrV4::new(receiver_addr, control_port);
         let stream = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5))
             .map_err(|e| format!("failed to connect MiPlay control {}: {}", addr, e))?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_nonblocking(true);
 
-        let mut reader = stream.try_clone().map_err(|e| format!("control clone failed: {}", e))?;
         let shared = Arc::new(ControlShared {
             peer_addr: addr,
             stop: AtomicBool::new(false),
@@ -508,9 +527,19 @@ impl MiPlayControlClient {
             let mut rx_buf = Vec::with_capacity(2048);
             let mut tmp = [0u8; 1024];
             while !shared_rx.stop.load(Ordering::Acquire) {
-                match reader.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
+                let read_res = {
+                    let Ok(mut slot) = shared_rx.stream.lock() else {
+                        break;
+                    };
+                    match slot.as_mut() {
+                        Some(stream) => Some(stream.read(&mut tmp)),
+                        None => None,
+                    }
+                };
+                match read_res {
+                    None => break,
+                    Some(Ok(0)) => break,
+                    Some(Ok(n)) => {
                         rx_buf.extend_from_slice(&tmp[..n]);
                         while let Some((mut frame, consumed)) = CommandFrame::try_decode(&rx_buf) {
                             rx_buf.drain(..consumed);
@@ -575,14 +604,17 @@ impl MiPlayControlClient {
                             }
                         }
                     }
-                    Err(ref e)
+                    Some(Err(ref e))
                         if e.kind() == ErrorKind::WouldBlock
                             || e.kind() == ErrorKind::TimedOut
-                            || e.kind() == ErrorKind::Interrupted => {}
-                    Err(ref e) if e.raw_os_error() == Some(997) => {
+                            || e.kind() == ErrorKind::Interrupted =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Some(Err(ref e)) if e.raw_os_error() == Some(997) => {
                         thread::sleep(Duration::from_millis(1));
                     }
-                    Err(_) => break,
+                    Some(Err(_)) => break,
                 }
             }
         });

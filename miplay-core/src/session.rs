@@ -242,20 +242,15 @@ impl MiPlayStreamEngine {
             };
 
             let _ = accepted.set_nodelay(true);
-            let _ = accepted.set_nonblocking(false);
-            let _ = accepted.set_read_timeout(Some(Duration::from_millis(100)));
-            let _ = accepted.set_write_timeout(Some(Duration::from_secs(2)));
-            let mut reader = match accepted.try_clone() {
-                Ok(s) => s,
-                Err(_) => {
-                    shared_ctrl.state.store(EngineState::Error as u8, Ordering::Release);
-                    return;
-                }
-            };
+            let _ = accepted.set_nonblocking(true);
             {
                 if let Ok(mut slot) = shared_ctrl.stream.lock() {
                     *slot = Some(accepted);
                 }
+            }
+            if shared_ctrl.stop.load(Ordering::Acquire) {
+                shared_ctrl.state.store(EngineState::Stopped as u8, Ordering::Release);
+                return;
             }
 
             shared_ctrl.state.store(EngineState::Handshaking as u8, Ordering::Release);
@@ -294,9 +289,20 @@ impl MiPlayStreamEngine {
             let mut rx_buf = Vec::with_capacity(4096);
             let mut tmp = [0u8; 2048];
             while !shared_ctrl.stop.load(Ordering::Acquire) {
-                match reader.read(&mut tmp) {
+                let read_res = {
+                    let Ok(mut slot) = shared_ctrl.stream.lock() else {
+                        break;
+                    };
+                    let Some(stream) = slot.as_mut() else {
+                        break;
+                    };
+                    stream.read(&mut tmp)
+                };
+                match read_res {
                     Ok(0) => {
-                        set_last_error(&shared_ctrl, "receiver closed RTSP TCP connection");
+                        if !shared_ctrl.stop.load(Ordering::Acquire) {
+                            set_last_error(&shared_ctrl, "receiver closed RTSP TCP connection");
+                        }
                         break;
                     }
                     Ok(n) => {
@@ -394,13 +400,24 @@ impl MiPlayStreamEngine {
                     Err(ref e)
                         if e.kind() == ErrorKind::WouldBlock
                             || e.kind() == ErrorKind::TimedOut
-                            || e.kind() == ErrorKind::Interrupted => {}
+                            || e.kind() == ErrorKind::Interrupted =>
+                    {
+                        let poll_ms = if shared_ctrl.state.load(Ordering::Acquire) == EngineState::Streaming as u8 {
+                            10
+                        } else {
+                            2
+                        };
+                        thread::sleep(Duration::from_millis(poll_ms));
+                    }
                     Err(ref e) if e.raw_os_error() == Some(997) => {
                         // Windows ERROR_IO_PENDING can transiently surface when a cloned
                         // WinSock handle performs concurrent timed read and write calls.
                         thread::sleep(Duration::from_millis(1));
                     }
                     Err(e) => {
+                        if shared_ctrl.stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         set_last_error(&shared_ctrl, &format!("RTSP read error: {}", e));
                         break;
                     }
@@ -677,9 +694,9 @@ impl MiPlayStreamEngine {
             let mut slot = self.shared.stream.lock().map_err(|_| "stream poisoned")?;
             let stream = slot.as_mut().ok_or("no active stream")?;
             let write_res = if let Some(ref buf) = batched {
-                stream.write_all(buf)
+                write_all_nonblocking(stream, buf, Duration::from_secs(5))
             } else if let Some(single) = frames.first() {
-                stream.write_all(single)
+                write_all_nonblocking(stream, single, Duration::from_secs(5))
             } else {
                 Ok(())
             };
@@ -688,7 +705,6 @@ impl MiPlayStreamEngine {
                 self.shared.state.store(EngineState::Error as u8, Ordering::Release);
                 return Err("write failed");
             }
-            let _ = stream.flush();
         }
         self.shared.access_units.fetch_add(1, Ordering::Relaxed);
         self.shared.rtp_frames.fetch_add(frame_count, Ordering::Relaxed);
@@ -1100,10 +1116,33 @@ fn set_last_error_if_empty(shared: &SharedState, msg: &str) {
     }
 }
 
+fn write_all_nonblocking(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "stream closed")),
+            Ok(n) => data = &data[n..],
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "TCP write timed out"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_all_locked(shared: &SharedState, bytes: &[u8]) -> bool {
     if let Ok(mut slot) = shared.stream.lock() {
         if let Some(s) = slot.as_mut() {
-            return s.write_all(bytes).is_ok() && s.flush().is_ok();
+            return write_all_nonblocking(s, bytes, Duration::from_secs(5)).is_ok();
         }
     }
     false
