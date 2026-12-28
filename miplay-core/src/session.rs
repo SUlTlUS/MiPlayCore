@@ -389,7 +389,15 @@ impl MiPlayStreamEngine {
                             }
                         }
                     }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+                    Err(ref e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::TimedOut
+                            || e.kind() == ErrorKind::Interrupted => {}
+                    Err(ref e) if e.raw_os_error() == Some(997) => {
+                        // Windows ERROR_IO_PENDING can transiently surface when a cloned
+                        // WinSock handle performs concurrent timed read and write calls.
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     Err(e) => {
                         set_last_error(&shared_ctrl, &format!("RTSP read error: {}", e));
                         break;

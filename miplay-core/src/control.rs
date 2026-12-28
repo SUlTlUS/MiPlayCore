@@ -575,7 +575,13 @@ impl MiPlayControlClient {
                             }
                         }
                     }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+                    Err(ref e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::TimedOut
+                            || e.kind() == ErrorKind::Interrupted => {}
+                    Err(ref e) if e.raw_os_error() == Some(997) => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     Err(_) => break,
                 }
             }
