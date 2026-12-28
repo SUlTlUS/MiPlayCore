@@ -2114,3 +2114,101 @@ fn engine_pause_sends_rtsp_pause_trigger_and_stops_au_rtp_counters() {
     rx.join().unwrap();
     engine.stop();
 }
+
+fn handshake_capturing_initial_time_offset(port: u16, m3_body: &str) -> (TcpStream, Vec<u8>, u64) {
+    let mut sock = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = Vec::new();
+    let _ = read_next_rtsp(&mut sock, &mut buf);
+    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").unwrap();
+    sock.write_all(
+        b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n",
+    )
+    .unwrap();
+    let _ = read_next_rtsp(&mut sock, &mut buf);
+    let _ = read_next_rtsp(&mut sock, &mut buf);
+    let m3_resp = format!(
+        "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+        m3_body.len(),
+        m3_body
+    );
+    sock.write_all(m3_resp.as_bytes()).unwrap();
+    let _ = read_next_rtsp(&mut sock, &mut buf);
+    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n").unwrap();
+    let _ = read_next_rtsp(&mut sock, &mut buf);
+    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n").unwrap();
+    sock.write_all(b"SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n").unwrap();
+    let setup_ok = read_next_rtsp(&mut sock, &mut buf);
+    let session = setup_ok.get_header("Session").unwrap().split(';').next().unwrap().to_string();
+    sock.write_all(
+        format!(
+            "PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {}\r\n\r\n",
+            session
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let _ = read_next_rtsp(&mut sock, &mut buf);
+    let to_req = read_next_rtsp(&mut sock, &mut buf);
+    assert!(to_req.start_line.starts_with("TIME_OFFSET "));
+    let initial_to: u64 = to_req.get_header("TimeOffset").unwrap().parse().unwrap();
+    sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n").unwrap();
+    (sock, buf, initial_to)
+}
+
+#[test]
+fn playback_delay_applies_to_aac_initial_and_runtime_time_offset() {
+    // 1. initial_time_offset_us = 0 sends TimeOffset: 0; runtime updates toggle sync/pass-through
+    let mut engine_zero = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        false,
+        AudioCodecPreference::AacOnly,
+        0,
+    );
+    engine_zero.start(0).unwrap();
+    let p_zero = engine_zero.control_port();
+    let (ack1_tx, ack1_rx) = std::sync::mpsc::channel();
+    let rx_zero = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (mut sock, mut buf, initial_to) = handshake_capturing_initial_time_offset(p_zero, m3);
+        assert_eq!(initial_to, 0);
+        let rt1 = read_next_rtsp(&mut sock, &mut buf);
+        assert!(rt1.start_line.starts_with("TIME_OFFSET "));
+        let val1: u64 = rt1.get_header("TimeOffset").unwrap().parse().unwrap();
+        assert!(val1 >= 300_000, "expected anchored TIME_OFFSET >= 300000, got {}", val1);
+        sock.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", rt1.cseq().unwrap()).as_bytes()).unwrap();
+        let _ = ack1_tx.send(());
+        let rt2 = read_next_rtsp(&mut sock, &mut buf);
+        assert!(rt2.start_line.starts_with("TIME_OFFSET "));
+        assert_eq!(rt2.get_header("TimeOffset"), Some("0"));
+        sock.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", rt2.cseq().unwrap()).as_bytes()).unwrap();
+    });
+    wait_until_streaming(&engine_zero);
+    engine_zero.set_playback_delay_us(300_000).unwrap();
+    ack1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    engine_zero.set_playback_delay_us(0).unwrap();
+    rx_zero.join().unwrap();
+    engine_zero.stop();
+
+    // 2. Non-zero initial_time_offset_us on AAC (non-LPCM) is anchored to monotonic_us()
+    let mut engine_sync = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        false,
+        AudioCodecPreference::AacOnly,
+        250_000,
+    );
+    engine_sync.start(0).unwrap();
+    let p_sync = engine_sync.control_port();
+    let (sync_done_tx, sync_done_rx) = std::sync::mpsc::channel();
+    let rx_sync = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (_sock, _buf, initial_to) = handshake_capturing_initial_time_offset(p_sync, m3);
+        assert!(initial_to >= 250_000, "expected AAC initial TimeOffset >= 250000, got {}", initial_to);
+        let _ = sync_done_rx.recv_timeout(Duration::from_secs(2));
+    });
+    wait_until_streaming(&engine_sync);
+    let _ = sync_done_tx.send(());
+    rx_sync.join().unwrap();
+    engine_sync.stop();
+}

@@ -994,6 +994,20 @@ pub unsafe extern "C" fn miplay_engine_update_time_offset(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miplay_engine_set_playback_delay(
+    handle: *const MiPlayStreamEngine,
+    delay_us: u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        if (*handle).set_playback_delay_us(delay_us).is_ok() { 0 } else { -2 }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miplay_engine_enable_control_safety(
     handle: *const MiPlayStreamEngine,
     key_16: *const u8,

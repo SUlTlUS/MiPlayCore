@@ -89,6 +89,7 @@ struct SharedState {
     recommended_buffer_ms: AtomicU32,
     paused: AtomicBool,
     last_pts_us: AtomicU64,
+    playback_delay_us: AtomicU64,
 }
 
 pub struct MiPlayStreamEngine {
@@ -153,6 +154,7 @@ impl MiPlayStreamEngine {
                 recommended_buffer_ms: AtomicU32::new(40),
                 paused: AtomicBool::new(false),
                 last_pts_us: AtomicU64::new(0),
+                playback_delay_us: AtomicU64::new(initial_time_offset_us),
             }),
             control_thread: None,
             timer_thread: None,
@@ -309,8 +311,8 @@ impl MiPlayStreamEngine {
                                     break;
                                 };
                                 let effective_time_offset = if rtsp.phase() == RtspPhase::AwaitingPlay
-                                    && rtsp.negotiated_audio_format().use_v2_header
-                                    && rtsp.negotiated_audio_format().encode_type == AudioEncodeType::Lpcm
+                                    && initial_offset > 0
+                                    && initial_offset < 60_000_000
                                 {
                                     monotonic_us().saturating_add(initial_offset)
                                 } else {
@@ -873,10 +875,10 @@ impl MiPlayStreamEngine {
         let mut last_err: Option<String> = None;
 
         let resume_offset = {
-            let initial_offset = self.initial_time_offset_us;
+            let delay_us = self.shared.playback_delay_us.load(Ordering::Acquire);
             let last_pts = self.shared.last_pts_us.load(Ordering::Acquire);
-            if initial_offset > 0 && initial_offset < 60_000_000 {
-                Some(monotonic_us().saturating_add(initial_offset).saturating_sub(last_pts))
+            if delay_us > 0 && delay_us < 60_000_000 {
+                Some(monotonic_us().saturating_add(delay_us).saturating_sub(last_pts))
             } else {
                 None
             }
@@ -999,6 +1001,19 @@ impl MiPlayStreamEngine {
             }
         }
         Ok(())
+    }
+
+    pub fn set_playback_delay_us(&self, delay_us: u64) -> Result<(), String> {
+        self.shared.playback_delay_us.store(delay_us, Ordering::Release);
+        let effective_offset = if delay_us == 0 {
+            0
+        } else if delay_us < 60_000_000 {
+            let last_pts = self.shared.last_pts_us.load(Ordering::Acquire);
+            monotonic_us().saturating_add(delay_us).saturating_sub(last_pts)
+        } else {
+            delay_us
+        };
+        self.update_time_offset_us(effective_offset)
     }
 
     pub fn enable_control_safety(
