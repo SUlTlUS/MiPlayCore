@@ -1911,3 +1911,101 @@ pub extern "C" fn miplay_uwb_is_pointed_at(
     })
     .unwrap_or(-99)
 }
+
+#[no_mangle]
+pub extern "C" fn miplay_control_is_session_owned(ipv4_be: u32, port: u16) -> i32 {
+    catch_unwind(|| {
+        let addr = Ipv4Addr::from(ipv4_be.to_be_bytes());
+        if crate::control::EndpointArbiter::is_session_owned(addr, port) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Probes a MiPlay speaker's device info over TCP control port (guarded by `EndpointArbiter`,
+/// never sends `CMD_CLOSE_DEVICE`).
+/// Returns `0` on success, `1` if an active session owns the endpoint, `-3` if buffer too small,
+/// or a negative error code on failure.
+#[no_mangle]
+pub unsafe extern "C" fn miplay_probe_device_info_json(
+    ipv4_be: u32,
+    port: u16,
+    timeout_ms: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_buf.is_null() || out_len.is_null() {
+            return -1;
+        }
+        let addr = Ipv4Addr::from(ipv4_be.to_be_bytes());
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(100) as u64);
+        match crate::control::probe_device_info(addr, port, timeout) {
+            Ok(None) => 1,
+            Ok(Some(fields)) => {
+                let json = device_info_to_json(&fields);
+                let bytes = json.as_bytes();
+                *out_len = bytes.len();
+                if bytes.len() > out_cap {
+                    return -3;
+                }
+                slice::from_raw_parts_mut(out_buf, bytes.len()).copy_from_slice(bytes);
+                0
+            }
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+/// Reads an idle MiPlay speaker's volume (`0..=100`).
+/// Returns `0` on success, `1` if an active session owns the endpoint, or negative on failure.
+#[no_mangle]
+pub unsafe extern "C" fn miplay_get_idle_volume(
+    ipv4_be: u32,
+    port: u16,
+    timeout_ms: u32,
+    out_volume: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_volume.is_null() {
+            return -1;
+        }
+        let addr = Ipv4Addr::from(ipv4_be.to_be_bytes());
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(100) as u64);
+        match crate::control::get_idle_volume(addr, port, timeout) {
+            Ok(None) => 1,
+            Ok(Some(vol)) => {
+                *out_volume = vol;
+                0
+            }
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+/// Sets an idle MiPlay speaker's volume (`0..=100`).
+/// Returns `0` on success, `1` if an active session owns the endpoint, or negative on failure.
+#[no_mangle]
+pub extern "C" fn miplay_set_idle_volume(
+    ipv4_be: u32,
+    port: u16,
+    volume: u32,
+    timeout_ms: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let addr = Ipv4Addr::from(ipv4_be.to_be_bytes());
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(100) as u64);
+        match crate::control::set_idle_volume(addr, port, volume, timeout) {
+            Ok(false) => 1,
+            Ok(true) => 0,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-99)
+}

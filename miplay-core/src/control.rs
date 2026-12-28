@@ -2,18 +2,18 @@
 //! Wire framing matches `MiPlayCommandFrameCodec.cs`:
 //! `'$' (0x24) + command(u16 BE) + sequence(u16 BE) + length(u32 BE) + payload`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::safety::{
-    md5_hex_lower, select_derived_aes_material, SafetyAuthAck, SafetyAuthChallenge,
-    SafetyDataSessionCipher, SafetyEnvelope, SafetyHashAlgorithm, SafetyInfoAck, SafetyInfoOffer,
-    AES_BLOCK_LEN, SAFETY_VALUE_TYPE,
+    hmac_sha1, md5_hex_lower, select_derived_aes_material, to_lower_hex, SafetyAuthAck,
+    SafetyAuthChallenge, SafetyDataSessionCipher, SafetyEnvelope, SafetyHashAlgorithm,
+    SafetyInfoAck, SafetyInfoOffer, AES_BLOCK_LEN, SAFETY_VALUE_TYPE,
 };
 
 pub const COMMAND_FRAME_MAGIC: u8 = 0x24;
@@ -471,10 +471,371 @@ impl ControlShared {
     }
 }
 
+#[derive(Default)]
+struct EndpointSlotState {
+    session_owned: bool,
+    active_transients: usize,
+}
+
+struct EndpointSlot {
+    state: Mutex<EndpointSlotState>,
+    cv: Condvar,
+}
+
+impl EndpointSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EndpointSlotState::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// Process-wide per-`(Ipv4Addr, port)` arbiter for MiPlay TCP control connections (default 8899).
+/// Ensures active streaming sessions hold exclusive ownership and transient discovery/volume calls
+/// skip active sessions and serialize among themselves.
+pub struct EndpointArbiter;
+
+fn arbiter_slots() -> &'static Mutex<HashMap<(Ipv4Addr, u16), Arc<EndpointSlot>>> {
+    static SLOTS: OnceLock<Mutex<HashMap<(Ipv4Addr, u16), Arc<EndpointSlot>>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_or_create_slot(addr: Ipv4Addr, port: u16) -> Arc<EndpointSlot> {
+    let mut map = arbiter_slots().lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry((addr, port)).or_insert_with(|| Arc::new(EndpointSlot::new())))
+}
+
+pub struct SessionEndpointLease {
+    slot: Arc<EndpointSlot>,
+    released: bool,
+}
+
+impl Drop for SessionEndpointLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.session_owned = false;
+        self.slot.cv.notify_all();
+    }
+}
+
+pub struct TransientEndpointLease {
+    slot: Arc<EndpointSlot>,
+    released: bool,
+}
+
+impl Drop for TransientEndpointLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_transients = st.active_transients.saturating_sub(1);
+        self.slot.cv.notify_all();
+    }
+}
+
+impl EndpointArbiter {
+    pub fn acquire_session(
+        addr: Ipv4Addr,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<SessionEndpointLease, String> {
+        let slot = get_or_create_slot(addr, port);
+        let deadline = Instant::now() + timeout;
+        let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.session_owned {
+            return Err(format!("another active MiPlay session already owns {}:{}", addr, port));
+        }
+        st.session_owned = true;
+        while st.active_transients > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                st.session_owned = false;
+                slot.cv.notify_all();
+                return Err(format!(
+                    "timed out waiting for transient probe on {}:{} to drain",
+                    addr, port
+                ));
+            }
+            let (guard, _) = slot
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        Ok(SessionEndpointLease {
+            slot: Arc::clone(&slot),
+            released: false,
+        })
+    }
+
+    pub fn try_acquire_transient(
+        addr: Ipv4Addr,
+        port: u16,
+        timeout: Duration,
+    ) -> Option<TransientEndpointLease> {
+        let slot = get_or_create_slot(addr, port);
+        let deadline = Instant::now() + timeout;
+        let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.session_owned {
+                return None;
+            }
+            if st.active_transients == 0 {
+                st.active_transients = 1;
+                return Some(TransientEndpointLease {
+                    slot: Arc::clone(&slot),
+                    released: false,
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = slot
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+
+    pub fn is_session_owned(addr: Ipv4Addr, port: u16) -> bool {
+        let map = arbiter_slots().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = map.get(&(addr, port)) else {
+            return false;
+        };
+        let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.session_owned
+    }
+}
+
+fn read_exact_nonblocking(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match stream.read(&mut buf[read_total..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed",
+                ))
+            }
+            Ok(n) => read_total += n,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == ErrorKind::WouldBlock
+                    || e.kind() == ErrorKind::TimedOut
+                    || e.raw_os_error() == Some(997) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "TCP read timed out",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_command_frame_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<CommandFrame, String> {
+    let mut header = [0u8; COMMAND_HEADER_LEN];
+    read_exact_nonblocking(stream, &mut header, deadline)
+        .map_err(|e| format!("failed to read frame header: {}", e))?;
+    if header[0] != COMMAND_FRAME_MAGIC {
+        return Err("invalid MiPlay command frame magic".to_string());
+    }
+    let command = u16::from_be_bytes([header[1], header[2]]);
+    let sequence = u16::from_be_bytes([header[3], header[4]]);
+    let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if len > MAX_PAYLOAD_LEN {
+        return Err(format!("MiPlay frame payload too large: {}", len));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        read_exact_nonblocking(stream, &mut payload, deadline)
+            .map_err(|e| format!("failed to read frame payload: {}", e))?;
+    }
+    Ok(CommandFrame {
+        command,
+        sequence,
+        payload,
+    })
+}
+
+fn compute_legacy_challenge_response(challenge: &[u8]) -> Vec<u8> {
+    let key_hex = md5_hex_lower(b"0.0.0.0");
+    let mac = hmac_sha1(&key_hex, challenge);
+    to_lower_hex(&mac).into_bytes()
+}
+
+fn open_transient_legacy_session(
+    addr: Ipv4Addr,
+    port: u16,
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("timed out before connecting".to_string());
+    }
+    let sock_addr = SocketAddrV4::new(addr, port);
+    let mut stream = TcpStream::connect_timeout(&sock_addr.into(), deadline - now)
+        .map_err(|e| format!("failed to connect {}: {}", sock_addr, e))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_nonblocking(true);
+
+    let mut challenge_frame = None;
+    for _ in 0..4 {
+        let frame = read_command_frame_deadline(&mut stream, deadline)?;
+        if frame.command == CMD_LEGACY_SAFETY_CHALLENGE && !frame.payload.is_empty() {
+            challenge_frame = Some(frame);
+            break;
+        }
+    }
+    let challenge = challenge_frame
+        .ok_or_else(|| "MiPlay speaker did not send legacy challenge".to_string())?;
+    let ver_frame = CommandFrame::encode(CMD_NATIVE_SOURCE_VERSION, 0, NATIVE_SOURCE_VERSION_PAYLOAD)
+        .map_err(|e| e.to_string())?;
+    let ack_bytes = compute_legacy_challenge_response(&challenge.payload);
+    let ack_frame =
+        CommandFrame::encode(CMD_LEGACY_SAFETY_ACK, challenge.sequence, &ack_bytes)
+            .map_err(|e| e.to_string())?;
+    let mut batch = Vec::with_capacity(ver_frame.len() + ack_frame.len());
+    batch.extend_from_slice(&ver_frame);
+    batch.extend_from_slice(&ack_frame);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    write_all_nonblocking(&mut stream, &batch, remaining)
+        .map_err(|e| format!("failed to write legacy handshake: {}", e))?;
+    Ok(stream)
+}
+
+/// Opens a transient TCP control connection (guarded by `EndpointArbiter`), completes the
+/// legacy `0x0028` challenge handshake, sends `CMD_GET_DEVICE_INFO`, and closes TCP cleanly
+/// without sending `CMD_CLOSE_DEVICE`. Returns `Ok(None)` if an active session owns the endpoint.
+pub fn probe_device_info(
+    addr: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let deadline = Instant::now() + timeout;
+    let Some(_lease) = EndpointArbiter::try_acquire_transient(addr, port, timeout) else {
+        return Ok(None);
+    };
+    let mut stream = open_transient_legacy_session(addr, port, deadline)?;
+    let get_info = CommandFrame::encode(CMD_GET_DEVICE_INFO, 1, &[]).map_err(|e| e.to_string())?;
+    write_all_nonblocking(
+        &mut stream,
+        &get_info,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map_err(|e| format!("failed to send GetDeviceInfo: {}", e))?;
+
+    for _ in 0..8 {
+        let frame = read_command_frame_deadline(&mut stream, deadline)?;
+        if frame.command == CMD_GET_DEVICE_INFO_ACK {
+            let (fields, _) = try_decode_device_info_map(&frame.payload)
+                .ok_or_else(|| "invalid GetDeviceInfoAck payload".to_string())?;
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(Some(fields));
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    Err("did not receive GetDeviceInfoAck".to_string())
+}
+
+/// Reads speaker volume (`0..=100`) over a transient TCP control connection without sending
+/// `CMD_CLOSE_DEVICE`. Returns `Ok(None)` if an active session owns the endpoint.
+pub fn get_idle_volume(
+    addr: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> Result<Option<u32>, String> {
+    let deadline = Instant::now() + timeout;
+    let Some(_lease) = EndpointArbiter::try_acquire_transient(addr, port, timeout) else {
+        return Ok(None);
+    };
+    let mut stream = open_transient_legacy_session(addr, port, deadline)?;
+    let req = CommandFrame::encode(CMD_GET_VOLUME, 1, &[]).map_err(|e| e.to_string())?;
+    write_all_nonblocking(
+        &mut stream,
+        &req,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map_err(|e| format!("failed to send GetVolume: {}", e))?;
+
+    for _ in 0..8 {
+        let frame = read_command_frame_deadline(&mut stream, deadline)?;
+        if frame.command == CMD_GET_VOLUME_ACK && frame.sequence == 1 && frame.payload.len() >= 4 {
+            let tail = &frame.payload[frame.payload.len() - 4..];
+            let vol = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            let _ = stream.shutdown(Shutdown::Both);
+            if vol <= 100 {
+                return Ok(Some(vol));
+            }
+            return Err(format!("invalid volume value: {}", vol));
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    Err("did not receive GetVolumeAck".to_string())
+}
+
+/// Sets speaker volume (`0..=100`) over a transient TCP control connection without sending
+/// `CMD_CLOSE_DEVICE`. Returns `Ok(false)` if an active session owns the endpoint.
+pub fn set_idle_volume(
+    addr: Ipv4Addr,
+    port: u16,
+    volume: u32,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let clamped = volume.min(100);
+    let deadline = Instant::now() + timeout;
+    let Some(_lease) = EndpointArbiter::try_acquire_transient(addr, port, timeout) else {
+        return Ok(false);
+    };
+    let mut stream = open_transient_legacy_session(addr, port, deadline)?;
+    let payload = encode_set_volume_payload(clamped).map_err(|e| e.to_string())?;
+    let req = CommandFrame::encode(CMD_SET_VOLUME, 1, &payload).map_err(|e| e.to_string())?;
+    write_all_nonblocking(
+        &mut stream,
+        &req,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map_err(|e| format!("failed to send SetVolume: {}", e))?;
+
+    for _ in 0..8 {
+        let frame = read_command_frame_deadline(&mut stream, deadline)?;
+        if frame.command == CMD_SET_VOLUME_ACK && frame.sequence == 1 && frame.payload.len() >= 4 {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(true);
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    Err("did not receive SetVolumeAck".to_string())
+}
+
 pub struct MiPlayControlClient {
     shared: Arc<ControlShared>,
     reader_thread: Option<JoinHandle<()>>,
     heartbeat_thread: Option<JoinHandle<()>>,
+    // Declared last so `MiPlayControlClient::drop` closes TCP 8899 and joins threads
+    // BEFORE releasing the endpoint lease.
+    _endpoint_lease: SessionEndpointLease,
 }
 
 fn write_all_nonblocking(
@@ -502,6 +863,8 @@ fn write_all_nonblocking(
 
 impl MiPlayControlClient {
     pub fn connect(receiver_addr: Ipv4Addr, control_port: u16) -> Result<Self, String> {
+        let endpoint_lease =
+            EndpointArbiter::acquire_session(receiver_addr, control_port, Duration::from_secs(3))?;
         let addr = SocketAddrV4::new(receiver_addr, control_port);
         let stream = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5))
             .map_err(|e| format!("failed to connect MiPlay control {}: {}", addr, e))?;
@@ -638,6 +1001,7 @@ impl MiPlayControlClient {
             shared,
             reader_thread: Some(reader_thread),
             heartbeat_thread: Some(heartbeat_thread),
+            _endpoint_lease: endpoint_lease,
         })
     }
 
@@ -974,5 +1338,154 @@ fn decode_notify_paused_state(payload: &[u8]) -> Option<bool> {
         2 => Some(false),
         3 => Some(true),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn endpoint_arbiter_enforces_mutual_exclusion_and_drains_transient() {
+        let ip = Ipv4Addr::new(198, 51, 100, 10);
+        let port = 28899;
+
+        let t1 = EndpointArbiter::try_acquire_transient(ip, port, Duration::from_millis(200))
+            .expect("first transient should succeed");
+        let ip_bg = ip;
+        let session_thread = thread::spawn(move || {
+            EndpointArbiter::acquire_session(ip_bg, port, Duration::from_secs(2))
+        });
+        thread::sleep(Duration::from_millis(30));
+
+        // While session is waiting, new transients are blocked immediately.
+        assert!(EndpointArbiter::try_acquire_transient(ip, port, Duration::from_millis(50)).is_none());
+        drop(t1);
+
+        let s1 = session_thread
+            .join()
+            .unwrap()
+            .expect("session should acquire after transient drains");
+        assert!(EndpointArbiter::is_session_owned(ip, port));
+        assert!(EndpointArbiter::acquire_session(ip, port, Duration::from_millis(50)).is_err());
+        assert!(EndpointArbiter::try_acquire_transient(ip, port, Duration::from_millis(50)).is_none());
+
+        // Different port is independent.
+        let s_other = EndpointArbiter::acquire_session(ip, port + 1, Duration::from_millis(50))
+            .expect("different port should be independent");
+        assert!(EndpointArbiter::is_session_owned(ip, port + 1));
+        drop(s_other);
+        drop(s1);
+        assert!(!EndpointArbiter::is_session_owned(ip, port));
+    }
+
+    #[test]
+    fn transient_probe_and_idle_volume_skip_close_device_and_respect_session_lease() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received_close = Arc::new(AtomicBool::new(false));
+        let received_close_srv = Arc::clone(&received_close);
+        let volume_state = Arc::new(AtomicU32::new(42));
+        let volume_state_srv = Arc::clone(&volume_state);
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let challenge = CommandFrame::encode(CMD_LEGACY_SAFETY_CHALLENGE, 7, b"nonce-123").unwrap();
+                stream.write_all(&challenge).unwrap();
+                let mut rx = Vec::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            rx.extend_from_slice(&tmp[..n]);
+                            while let Some((frame, consumed)) = CommandFrame::try_decode(&rx) {
+                                rx.drain(..consumed);
+                                match frame.command {
+                                    CMD_CLOSE_DEVICE => {
+                                        received_close_srv.store(true, Ordering::Release);
+                                    }
+                                    CMD_GET_DEVICE_INFO => {
+                                        let payload = encode_device_info_map(&[
+                                            ("miName", "OH2P Test"),
+                                            ("model", "OH2P"),
+                                            ("deviceId", "dev-01"),
+                                            ("support", "audio"),
+                                        ])
+                                        .unwrap();
+                                        let ack = CommandFrame::encode(
+                                            CMD_GET_DEVICE_INFO_ACK,
+                                            frame.sequence,
+                                            &payload,
+                                        )
+                                        .unwrap();
+                                        stream.write_all(&ack).unwrap();
+                                    }
+                                    CMD_GET_VOLUME => {
+                                        let vol = volume_state_srv.load(Ordering::Acquire).to_be_bytes();
+                                        let ack = CommandFrame::encode(
+                                            CMD_GET_VOLUME_ACK,
+                                            frame.sequence,
+                                            &vol,
+                                        )
+                                        .unwrap();
+                                        stream.write_all(&ack).unwrap();
+                                    }
+                                    CMD_SET_VOLUME => {
+                                        let vol = u32::from_be_bytes(
+                                            frame.payload[..4].try_into().unwrap(),
+                                        );
+                                        volume_state_srv.store(vol, Ordering::Release);
+                                        let ack = CommandFrame::encode(
+                                            CMD_SET_VOLUME_ACK,
+                                            frame.sequence,
+                                            &vol.to_be_bytes(),
+                                        )
+                                        .unwrap();
+                                        stream.write_all(&ack).unwrap();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let fields = probe_device_info(Ipv4Addr::LOCALHOST, port, Duration::from_secs(2))
+            .unwrap()
+            .expect("probe should succeed when idle");
+        let json = device_info_to_json(&fields);
+        assert!(json.contains("OH2P Test"));
+        assert!(json.contains("dev-01"));
+
+        let vol = get_idle_volume(Ipv4Addr::LOCALHOST, port, Duration::from_secs(2))
+            .unwrap()
+            .expect("get_idle_volume should succeed");
+        assert_eq!(vol, 42);
+
+        let updated = set_idle_volume(Ipv4Addr::LOCALHOST, port, 67, Duration::from_secs(2))
+            .unwrap();
+        assert!(updated);
+        assert_eq!(volume_state.load(Ordering::Acquire), 67);
+
+        // When session owns endpoint, transient helpers return Ok(None) / Ok(false) immediately.
+        let lease = EndpointArbiter::acquire_session(Ipv4Addr::LOCALHOST, port, Duration::from_secs(1))
+            .unwrap();
+        assert!(probe_device_info(Ipv4Addr::LOCALHOST, port, Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+        assert!(get_idle_volume(Ipv4Addr::LOCALHOST, port, Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+        assert!(!set_idle_volume(Ipv4Addr::LOCALHOST, port, 10, Duration::from_millis(100)).unwrap());
+        drop(lease);
+
+        server.join().unwrap();
+        assert!(!received_close.load(Ordering::Acquire));
     }
 }
