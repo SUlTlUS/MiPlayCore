@@ -447,6 +447,30 @@ pub unsafe extern "C" fn miplay_engine_is_paused(handle: *const MiPlayStreamEngi
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miplay_engine_get_clock_anchor(
+    handle: *const MiPlayStreamEngine,
+    out_time_offset_us: *mut u64,
+    out_pts_us: *mut u64,
+    out_clock_now_us: *mut u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_time_offset_us.is_null()
+            || out_pts_us.is_null()
+            || out_clock_now_us.is_null()
+        {
+            return -1;
+        }
+        let (to, pts, now) = (*handle).clock_anchor();
+        *out_time_offset_us = to;
+        *out_pts_us = pts;
+        *out_clock_now_us = now;
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miplay_build_mdns_ptr_query(
     service_ptr: *const u8,
     service_len: usize,

@@ -40,9 +40,9 @@ pub use discovery::{
 pub use dlna_http::{build_indefinite_wav_header, DlnaHttpStreamServer, DlnaServerStats};
 pub use history::{AudioHistoryBuffer, HistoryPacket, DEFAULT_RETENTION_WINDOW_US};
 pub use mpeg_ts::{
-    build_xiaomi_v2_lpcm_payload, normalize_adts_frame, should_include_program_tables,
-    write_adts_header, AdtsStreamParser, MpegTsAudioMuxer, RtpTcpPacketizer,
-    AAC_SILENCE_48K_STEREO, DEFAULT_SSRC,
+    build_wfd_lpcm_payload, build_xiaomi_v2_lpcm_payload, normalize_adts_frame,
+    should_include_program_tables, write_adts_header, AdtsStreamParser, MpegTsAudioMuxer,
+    RtpTcpPacketizer, AAC_SILENCE_48K_STEREO, DEFAULT_SSRC,
 };
 pub use multi_room::MiPlayMultiRoomHub;
 pub use nearby::{

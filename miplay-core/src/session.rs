@@ -15,8 +15,9 @@ use crate::clock_sync::{ClockSync, TimerResponseLayout, TimerSample, WfdMediaClo
 use crate::control::{MiPlayControlClient, SafetyHandshakeResult};
 use crate::history::{AudioHistoryBuffer, HistoryPacket};
 use crate::mpeg_ts::{
-    normalize_adts_frame, should_include_program_tables, MpegTsAudioMuxer, RtpTcpPacketizer,
-    AAC_ELD_STREAM_TYPE, AUDIO_STREAM_ID, DEFAULT_SSRC, WFD_LPCM_FRAME_BYTES,
+    build_wfd_lpcm_payload, build_xiaomi_v2_lpcm_payload, normalize_adts_frame,
+    should_include_program_tables, MpegTsAudioMuxer, RtpTcpPacketizer, AAC_ELD_STREAM_TYPE,
+    AUDIO_STREAM_ID, DEFAULT_SSRC, WFD_LPCM_FRAME_BYTES,
 };
 use crate::rtsp::{RtspMessage, RtspPhase, WfdSourceRtspSession};
 use crate::safety::{AudioAccessUnitCipher, AES_BLOCK_LEN};
@@ -90,6 +91,7 @@ struct SharedState {
     paused: AtomicBool,
     last_pts_us: AtomicU64,
     playback_delay_us: AtomicU64,
+    committed_time_offset_us: AtomicU64,
 }
 
 pub struct MiPlayStreamEngine {
@@ -155,6 +157,7 @@ impl MiPlayStreamEngine {
                 paused: AtomicBool::new(false),
                 last_pts_us: AtomicU64::new(0),
                 playback_delay_us: AtomicU64::new(initial_time_offset_us),
+                committed_time_offset_us: AtomicU64::new(0),
             }),
             control_thread: None,
             timer_thread: None,
@@ -316,7 +319,8 @@ impl MiPlayStreamEngine {
                                 let Some(rtsp) = slot.as_mut() else {
                                     break;
                                 };
-                                let effective_time_offset = if rtsp.phase() == RtspPhase::AwaitingPlay
+                                let was_awaiting_play = rtsp.phase() == RtspPhase::AwaitingPlay;
+                                let effective_time_offset = if was_awaiting_play
                                     && initial_offset > 0
                                     && initial_offset < 60_000_000
                                 {
@@ -325,6 +329,9 @@ impl MiPlayStreamEngine {
                                     initial_offset
                                 };
                                 let t = rtsp.process_inbound(&msg, effective_time_offset);
+                                if t.accepted && was_awaiting_play && (t.ready || t.phase == RtspPhase::AwaitingTimeOffsetAck) {
+                                    shared_ctrl.committed_time_offset_us.store(effective_time_offset, Ordering::Release);
+                                }
                                 let (neg, summary, enc) = if t.ready {
                                     (
                                         Some(rtsp.negotiated_audio_format().clone()),
@@ -450,7 +457,7 @@ impl MiPlayStreamEngine {
         let pts_90khz = (pts_us.saturating_mul(9)) / 100;
         let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
         let (pcr_opt, pcr_ext) = if should_include_program_tables(au_idx) {
-            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(pts_us);
+            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(monotonic_us());
             (Some(base), ext)
         } else {
             (None, 0)
@@ -512,7 +519,7 @@ impl MiPlayStreamEngine {
         let pts_90khz = (pts_us.saturating_mul(9)) / 100;
         let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
         let (pcr_opt, pcr_ext) = if should_include_program_tables(au_idx) {
-            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(pts_us);
+            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(monotonic_us());
             (Some(base), ext)
         } else {
             (None, 0)
@@ -606,22 +613,25 @@ impl MiPlayStreamEngine {
         } else {
             (None, 0)
         };
+        let clear_payload =
+            build_xiaomi_v2_lpcm_payload(pcm16_le, sample_rate, 2, 16, pts_us, include_config);
         let encrypted = {
             let mut cslot = self.shared.audio_cipher.lock().map_err(|_| "audio cipher poisoned")?;
-            cslot.as_mut().map(|c| c.encrypt(pcm16_le).1)
+            cslot.as_mut().map(|c| c.encrypt(&clear_payload))
         };
-        let payload = encrypted.as_deref().unwrap_or(pcm16_le);
         let ts = {
             let mut muxer = self.shared.muxer.lock().map_err(|_| "muxer poisoned")?;
-            match muxer.mux_xiaomi_v2_lpcm_access_unit(
+            let (payload, iv_opt) = match &encrypted {
+                Some((iv, ct)) => (ct.as_slice(), Some(iv)),
+                None => (clear_payload.as_slice(), None),
+            };
+            match muxer.mux_lpcm_pes_payload_with_iv(
                 payload,
                 sample_rate,
-                2,
-                16,
-                pts_us,
-                include_config,
+                pts_90khz,
                 pcr_opt,
                 pcr_ext,
+                iv_opt,
             ) {
                 Ok(b) => b,
                 Err(e) => {
@@ -644,19 +654,30 @@ impl MiPlayStreamEngine {
         let pts_90khz = (pts_us.saturating_mul(9)) / 100;
         let au_idx = self.shared.pcr_counter.fetch_add(1, Ordering::Relaxed);
         let (pcr_opt, pcr_ext) = if should_include_program_tables(au_idx) {
-            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(pts_us);
+            let (base, ext) = WfdMediaClock::create_tablet_pcr_27mhz(monotonic_us());
             (Some(base), ext)
         } else {
             (None, 0)
         };
+        let clear_payload = build_wfd_lpcm_payload(pcm16_le, sample_rate)?;
         let encrypted = {
             let mut cslot = self.shared.audio_cipher.lock().map_err(|_| "audio cipher poisoned")?;
-            cslot.as_mut().map(|c| c.encrypt(pcm16_le).1)
+            cslot.as_mut().map(|c| c.encrypt(&clear_payload))
         };
-        let payload = encrypted.as_deref().unwrap_or(pcm16_le);
         let ts = {
             let mut muxer = self.shared.muxer.lock().map_err(|_| "muxer poisoned")?;
-            match muxer.mux_lpcm_access_unit(payload, sample_rate, pts_90khz, pcr_opt, pcr_ext) {
+            let (payload, iv_opt) = match &encrypted {
+                Some((iv, ct)) => (ct.as_slice(), Some(iv)),
+                None => (clear_payload.as_slice(), None),
+            };
+            match muxer.mux_lpcm_pes_payload_with_iv(
+                payload,
+                sample_rate,
+                pts_90khz,
+                pcr_opt,
+                pcr_ext,
+                iv_opt,
+            ) {
                 Ok(b) => b,
                 Err(e) => {
                     set_last_error(
@@ -1016,7 +1037,18 @@ impl MiPlayStreamEngine {
                 let _ = rtsp.mark_runtime_time_offset_sent();
             }
         }
+        self.shared.committed_time_offset_us.store(offset_us, Ordering::Release);
         Ok(())
+    }
+
+    /// Returns `(committed_time_offset_us, last_pts_us, clock_now_us)` for host-side
+    /// local + speaker time-aligned playback.
+    pub fn clock_anchor(&self) -> (u64, u64, u64) {
+        (
+            self.shared.committed_time_offset_us.load(Ordering::Acquire),
+            self.shared.last_pts_us.load(Ordering::Acquire),
+            monotonic_us(),
+        )
     }
 
     pub fn set_playback_delay_us(&self, delay_us: u64) -> Result<(), String> {
@@ -1151,6 +1183,9 @@ fn write_all_locked(shared: &SharedState, bytes: &[u8]) -> bool {
 fn monotonic_us() -> u64 {
     use std::sync::OnceLock;
     use std::time::Instant;
+    // Use a non-zero epoch offset (1000 s) so TIME_OFFSET / Timer T2/T3 / PCR
+    // resemble CLOCK_MONOTONIC values and avoid small-value edge cases on receivers.
+    const MONOTONIC_EPOCH_US: u64 = 1_000_000_000;
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+    MONOTONIC_EPOCH_US.saturating_add(START.get_or_init(Instant::now).elapsed().as_micros() as u64)
 }

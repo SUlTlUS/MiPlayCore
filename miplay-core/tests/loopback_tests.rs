@@ -2212,3 +2212,89 @@ fn playback_delay_applies_to_aac_initial_and_runtime_time_offset() {
     rx_sync.join().unwrap();
     engine_sync.stop();
 }
+
+#[test]
+fn loopback_v2_encrypted_lpcm_emits_pes_0x8e_iv_and_decrypts_cleanly() {
+    let key: [u8; 16] = *b"0123456789abcdef";
+    let iv: [u8; 16] = *b"fedcba9876543210";
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        250_000,
+    );
+    engine.enable_audio_cipher(key, iv).unwrap();
+    engine.start(0).unwrap();
+    let ctrl_port = engine.control_port();
+    let pcm: Vec<u8> = (0u8..128).collect();
+    let pcm_expected = pcm.clone();
+
+    let rx = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+        let (mut sock, mut buf, initial_to) = handshake_capturing_initial_time_offset(ctrl_port, m3);
+        assert!(
+            initial_to >= 1_000_000_000 + 250_000,
+            "expected non-zero monotonic epoch TIME_OFFSET, got {}",
+            initial_to
+        );
+
+        let mut ts_bytes = Vec::new();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if buf.len() >= 4 && buf[0] == 0x24 {
+                let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                if buf.len() >= 4 + len {
+                    ts_bytes.extend_from_slice(&buf[4 + 12..4 + len]);
+                    break;
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
+            }
+        }
+        // Locate PES packet on audio PID (0x1100).
+        let mut pes = Vec::new();
+        for pkt in ts_bytes.chunks_exact(188) {
+            let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+            if pid == 0x1100 {
+                let afc = (pkt[3] >> 4) & 0x03;
+                let mut off = 4usize;
+                if afc == 3 {
+                    off += 1 + pkt[4] as usize;
+                }
+                if off < 188 {
+                    pes.extend_from_slice(&pkt[off..]);
+                }
+            }
+        }
+        assert!(pes.len() > 33, "expected encrypted V2 LPCM PES packet");
+        assert_eq!(&pes[0..4], &[0x00, 0x00, 0x01, 0xBD]);
+        assert_eq!(pes[7], 0x81, "expected PES_extension_flag=1");
+        assert_eq!(pes[14], 0x8E, "expected HyperOS 0x8E IV marker");
+        let pes_iv: [u8; 16] = pes[15..31].try_into().unwrap();
+        let header_len = pes[8] as usize;
+        let payload_start = 9 + header_len;
+        let pes_total = 6 + u16::from_be_bytes([pes[4], pes[5]]) as usize;
+        let ciphertext = &pes[payload_start..pes_total];
+
+        let mut dec = miplay_core::safety::AudioAccessUnitCipher::new(key, pes_iv);
+        let plain = dec.decrypt(ciphertext);
+        assert_eq!(plain[0], 0xFF);
+        assert_eq!(plain[1], 0x03);
+        assert_eq!(&plain[2 + 14 + 16..], pcm_expected.as_slice());
+    });
+
+    wait_until_streaming(&engine);
+    engine.push_pcm16(&pcm, 48_000, 42_000).unwrap();
+    rx.join().unwrap();
+
+    let (committed_to, last_pts, clock_now) = engine.clock_anchor();
+    assert!(committed_to >= 1_000_000_000 + 250_000);
+    assert_eq!(last_pts, 42_000);
+    assert!(clock_now >= 1_000_000_000);
+    engine.stop();
+}
