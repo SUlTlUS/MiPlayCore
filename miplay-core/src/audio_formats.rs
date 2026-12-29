@@ -131,11 +131,12 @@ impl AudioFormats {
     }
 
     /// Returns `false` for receiver stacks known to advertise raw LPCM bits in M3
-    /// without implementing an `audio/raw` decoder (e.g. LX06 `audio-speaker-mico-cloud`).
+    /// without implementing an `audio/raw` decoder (e.g. LX06 `audio-speaker-mico-cloud`
+    /// and OH2P `OH2P-os2-*`, whose `mpap` `MiPlay_AudioDecodeImpl::open` only
+    /// instantiates FDK-AAC for `audio/mp4a-latm` and `audio/aac-eld`).
     pub fn receiver_supports_raw_lpcm(receiver_lib_version: &str) -> bool {
-        !receiver_lib_version
-            .to_ascii_lowercase()
-            .contains("audio-speaker-mico-cloud")
+        let lower = receiver_lib_version.to_ascii_lowercase();
+        !lower.contains("audio-speaker-mico-cloud") && !contains_ascii_token(&lower, "oh2p")
     }
 
     /// Returns the effective source format mask and codec preference for a receiver,
@@ -341,4 +342,10 @@ impl AudioFormats {
 
         NegotiatedAudioFormat::legacy_aac_48k()
     }
+}
+
+fn contains_ascii_token(haystack_lower: &str, token_lower: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token_lower)
 }
