@@ -5,7 +5,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -79,6 +79,7 @@ struct SharedState {
     last_negotiation: Mutex<String>,
     lpcm_pending: Mutex<Vec<u8>>,
     wfd_lpcm_samples_sent: AtomicU64,
+    v2_lpcm_frame_bytes: AtomicUsize,
     pcr_counter: AtomicU64,
     receiver_latency_ms: AtomicU32,
     receiver_bitrate_bps: AtomicU32,
@@ -145,6 +146,7 @@ impl MiPlayStreamEngine {
                 last_negotiation: Mutex::new(String::new()),
                 lpcm_pending: Mutex::new(Vec::with_capacity(4096)),
                 wfd_lpcm_samples_sent: AtomicU64::new(0),
+                v2_lpcm_frame_bytes: AtomicUsize::new(0),
                 pcr_counter: AtomicU64::new(0),
                 receiver_latency_ms: AtomicU32::new(0),
                 receiver_bitrate_bps: AtomicU32::new(0),
@@ -574,7 +576,48 @@ impl MiPlayStreamEngine {
         }
         self.shared.last_pts_us.store(pts_us, Ordering::Release);
         if self.shared.use_v2.load(Ordering::Acquire) != 0 {
-            return self.push_xiaomi_v2_lpcm(pcm16_le, sample_rate, pts_us);
+            let mut frame_bytes = self.shared.v2_lpcm_frame_bytes.load(Ordering::Acquire);
+            if frame_bytes == 0 {
+                match self.shared.v2_lpcm_frame_bytes.compare_exchange(
+                    0,
+                    pcm16_le.len(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => frame_bytes = pcm16_le.len(),
+                    Err(existing) => frame_bytes = existing,
+                }
+            }
+            let fast_path = {
+                let pending = self.shared.lpcm_pending.lock().map_err(|_| "lpcm pending lock poisoned")?;
+                pending.is_empty() && pcm16_le.len() == frame_bytes
+            };
+            if fast_path {
+                self.shared
+                    .wfd_lpcm_samples_sent
+                    .fetch_add((pcm16_le.len() / 4) as u64, Ordering::Relaxed);
+                return self.push_xiaomi_v2_lpcm(pcm16_le, sample_rate, pts_us);
+            }
+            // OH2P mpap locks mCurrentPcmInfo.mBytesPerFrame from AU 0's samplesPerFrame
+            // and aborts with CHECK_EQ(copy % mBytesPerFrame, 0U) on mismatched sizes.
+            {
+                let mut pending = self.shared.lpcm_pending.lock().map_err(|_| "lpcm pending lock poisoned")?;
+                pending.extend_from_slice(pcm16_le);
+            }
+            loop {
+                let chunk = {
+                    let mut pending = self.shared.lpcm_pending.lock().map_err(|_| "lpcm pending lock poisoned")?;
+                    if pending.len() < frame_bytes {
+                        break;
+                    }
+                    pending.drain(..frame_bytes).collect::<Vec<u8>>()
+                };
+                let chunk_samples = (frame_bytes / 4) as u64;
+                let sent_before = self.shared.wfd_lpcm_samples_sent.fetch_add(chunk_samples, Ordering::Relaxed);
+                let chunk_pts_us = sent_before.saturating_mul(1_000_000) / (sample_rate.max(1) as u64);
+                self.push_xiaomi_v2_lpcm(&chunk, sample_rate, chunk_pts_us)?;
+            }
+            return Ok(());
         }
         // Standard WFD LPCM (including LX06 `audio-speaker-mico-cloud`) requires exact
         // multiples of 320 bytes (80 stereo 16-bit samples per frame_count unit).
