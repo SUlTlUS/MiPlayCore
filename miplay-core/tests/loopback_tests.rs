@@ -1518,6 +1518,39 @@ fn receiver_aware_codec_selection_and_video_latency_unit() {
     assert_eq!(f_mico.sample_rate, 48_000);
     assert!(f_mico.use_v2_header);
 
+    // 1b. OH2P speaker + V2 63 3 3 -> V2 AAC 48kHz (`wfd_audio_codecs_v2: 1 1`) under AutoPreferLowLatency
+    //     (OH2P mpap MiPlay_AudioDecodeImpl::open only implements audio/mp4a-latm and audio/aac-eld).
+    assert!(!AudioFormats::receiver_supports_raw_lpcm("OH2P-os2-release1.0-hotfix 2.2.5042720"));
+    assert!(!AudioFormats::receiver_supports_raw_lpcm("oh2p 1.62.41"));
+    assert!(AudioFormats::receiver_supports_raw_lpcm("OH2PRO-os2 2.2.5042720"));
+    assert!(AudioFormats::receiver_supports_raw_lpcm("XOH2P-os2 2.2.5042720"));
+    let (h_oh2p, f_oh2p) = negotiate_with_version("OH2P-os2-release1.0-hotfix 2.2.5042720", v2_m3, true);
+    assert_eq!(h_oh2p, "wfd_audio_codecs_v2: 1 1");
+    assert_eq!(f_oh2p.encode_type, AudioEncodeType::Aac);
+    assert_eq!(f_oh2p.sample_rate, 48_000);
+    assert!(f_oh2p.use_v2_header);
+
+    // 1c. OH2P with host AAC-ELD support selects V2 AAC-ELD (`wfd_audio_codecs_v2: 2 1`),
+    //     while explicit LpcmPreferred still permits V2 LPCM override.
+    let (oh2p_eld_src, oh2p_eld_pref) = AudioFormats::source_for_receiver_with_caps(
+        "OH2P-os2-release1.0-hotfix 2.2.5042720",
+        AudioCodecPreference::AutoPreferLowLatency,
+        true,
+    );
+    let (sink_v2, is_v2) = AudioFormats::parse_from_m3_body(v2_m3).unwrap();
+    let f_oh2p_eld = oh2p_eld_src.pick_best_format(&sink_v2, oh2p_eld_pref, is_v2);
+    assert_eq!(f_oh2p_eld.to_header_line(), "wfd_audio_codecs_v2: 2 1");
+    assert_eq!(f_oh2p_eld.encode_type, AudioEncodeType::AacEld);
+
+    let (oh2p_lpcm_src, oh2p_lpcm_pref) = AudioFormats::source_for_receiver_with_caps(
+        "OH2P-os2-release1.0-hotfix 2.2.5042720",
+        AudioCodecPreference::LpcmPreferred,
+        false,
+    );
+    let f_oh2p_lpcm = oh2p_lpcm_src.pick_best_format(&sink_v2, oh2p_lpcm_pref, is_v2);
+    assert_eq!(f_oh2p_lpcm.to_header_line(), "wfd_audio_codecs_v2: 0 1");
+    assert_eq!(f_oh2p_lpcm.encode_type, AudioEncodeType::Lpcm);
+
     // 2. non-mico-cloud V2 receiver + V2 63 3 3 -> V2 LPCM 48kHz (`wfd_audio_codecs_v2: 0 1`)
     let (h_disp, f_disp) = negotiate_with_version("audio-display-release2.1 2.1.5061014", v2_m3, true);
     assert_eq!(h_disp, "wfd_audio_codecs_v2: 0 1");
