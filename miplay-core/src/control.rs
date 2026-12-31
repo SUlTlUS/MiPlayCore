@@ -397,10 +397,11 @@ impl ControlShared {
     }
 
     fn reconnect_stream(&self) -> Result<TcpStream, String> {
-        let stream = TcpStream::connect_timeout(&self.peer_addr.into(), Duration::from_secs(3))
+        let mut stream = TcpStream::connect_timeout(&self.peer_addr.into(), Duration::from_secs(3))
             .map_err(|e| format!("failed to reconnect MiPlay control {}: {}", self.peer_addr, e))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_nonblocking(true);
+        try_answer_initial_legacy_challenge(&mut stream, Duration::from_millis(150));
         Ok(stream)
     }
 
@@ -866,10 +867,13 @@ impl MiPlayControlClient {
         let endpoint_lease =
             EndpointArbiter::acquire_session(receiver_addr, control_port, Duration::from_secs(3))?;
         let addr = SocketAddrV4::new(receiver_addr, control_port);
-        let stream = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5))
+        let mut stream = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5))
             .map_err(|e| format!("failed to connect MiPlay control {}: {}", addr, e))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_nonblocking(true);
+        // HyperOS 2.0 / OH2P speakers send an immediate 0x0028 legacy safety challenge on TCP 8899
+        // and close the control socket (~0.5s after OpenDevice) if 0x0029 is not answered.
+        try_answer_initial_legacy_challenge(&mut stream, Duration::from_millis(150));
 
         let shared = Arc::new(ControlShared {
             peer_addr: addr,
@@ -900,8 +904,20 @@ impl MiPlayControlClient {
                     }
                 };
                 match read_res {
-                    None => break,
-                    Some(Ok(0)) => break,
+                    None => {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Some(Ok(0)) => {
+                        // Drop the dead socket immediately so subsequent send_command calls
+                        // reconnect cleanly instead of writing into a half-closed kernel buffer.
+                        if let Ok(mut slot) = shared_rx.stream.lock() {
+                            slot.take();
+                        }
+                        rx_buf.clear();
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
                     Some(Ok(n)) => {
                         rx_buf.extend_from_slice(&tmp[..n]);
                         while let Some((mut frame, consumed)) = CommandFrame::try_decode(&rx_buf) {
@@ -916,6 +932,19 @@ impl MiPlayControlClient {
                                 }
                             }
                             match frame.command {
+                                CMD_LEGACY_SAFETY_CHALLENGE if !frame.payload.is_empty() => {
+                                    let ack_bytes = compute_legacy_challenge_response(&frame.payload);
+                                    if let Ok(mut slot) = shared_rx.stream.lock() {
+                                        if let Some(stream) = slot.as_mut() {
+                                            let _ = shared_rx.write_frame(
+                                                stream,
+                                                CMD_LEGACY_SAFETY_ACK,
+                                                frame.sequence,
+                                                &ack_bytes,
+                                            );
+                                        }
+                                    }
+                                }
                                 CMD_PAUSE_ACK => {
                                     shared_rx.paused.store(true, Ordering::Release);
                                 }
@@ -923,12 +952,12 @@ impl MiPlayControlClient {
                                     shared_rx.paused.store(false, Ordering::Release);
                                 }
                                 CMD_SET_VOLUME_ACK => {
-                                    if frame.payload.len() == 4 {
+                                    // OH2P returns 5 bytes (1-byte status + 4-byte BE volume);
+                                    // legacy receivers return 4 bytes (BE volume).
+                                    if frame.payload.len() >= 4 {
+                                        let tail = &frame.payload[frame.payload.len() - 4..];
                                         let vol = u32::from_be_bytes([
-                                            frame.payload[0],
-                                            frame.payload[1],
-                                            frame.payload[2],
-                                            frame.payload[3],
+                                            tail[0], tail[1], tail[2], tail[3],
                                         ]);
                                         if vol <= 100 {
                                             shared_rx.last_volume.store(vol, Ordering::Release);
@@ -952,6 +981,10 @@ impl MiPlayControlClient {
                                     shared_rx.notify_count.fetch_add(1, Ordering::Relaxed);
                                     if let Some(paused) = decode_notify_paused_state(&frame.payload) {
                                         shared_rx.paused.store(paused, Ordering::Release);
+                                    }
+                                    if let Some(vol) = decode_notify_volume(&frame.payload) {
+                                        shared_rx.last_volume.store(vol, Ordering::Release);
+                                        shared_rx.has_volume.store(true, Ordering::Release);
                                     }
                                 }
                                 _ => {}
@@ -977,7 +1010,13 @@ impl MiPlayControlClient {
                     Some(Err(ref e)) if e.raw_os_error() == Some(997) => {
                         thread::sleep(Duration::from_millis(1));
                     }
-                    Some(Err(_)) => break,
+                    Some(Err(_)) => {
+                        if let Ok(mut slot) = shared_rx.stream.lock() {
+                            slot.take();
+                        }
+                        rx_buf.clear();
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
         });
@@ -1318,6 +1357,35 @@ impl Drop for MiPlayControlClient {
     }
 }
 
+fn try_answer_initial_legacy_challenge(stream: &mut TcpStream, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    if let Ok(frame) = read_command_frame_deadline(stream, deadline) {
+        if frame.command == CMD_LEGACY_SAFETY_CHALLENGE && !frame.payload.is_empty() {
+            let ver_frame = match CommandFrame::encode(
+                CMD_NATIVE_SOURCE_VERSION,
+                0,
+                NATIVE_SOURCE_VERSION_PAYLOAD,
+            ) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            let ack_bytes = compute_legacy_challenge_response(&frame.payload);
+            let ack_frame = match CommandFrame::encode(
+                CMD_LEGACY_SAFETY_ACK,
+                frame.sequence,
+                &ack_bytes,
+            ) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            let mut batch = Vec::with_capacity(ver_frame.len() + ack_frame.len());
+            batch.extend_from_slice(&ver_frame);
+            batch.extend_from_slice(&ack_frame);
+            let _ = write_all_nonblocking(stream, &batch, Duration::from_secs(2));
+        }
+    }
+}
+
 fn decode_notify_paused_state(payload: &[u8]) -> Option<bool> {
     if payload.is_empty() {
         return None;
@@ -1339,6 +1407,31 @@ fn decode_notify_paused_state(payload: &[u8]) -> Option<bool> {
         3 => Some(true),
         _ => None,
     }
+}
+
+fn decode_notify_volume(payload: &[u8]) -> Option<u32> {
+    if payload.is_empty() {
+        return None;
+    }
+    let label_len = payload[0] as usize;
+    if label_len == 0 || payload.len() < 1 + label_len + 5 {
+        return None;
+    }
+    let label = std::str::from_utf8(&payload[1..1 + label_len]).ok()?;
+    if label != "volume" {
+        return None;
+    }
+    let type_offset = 1 + label_len;
+    if payload[type_offset] != 0x07 {
+        return None;
+    }
+    let vol = u32::from_be_bytes([
+        payload[type_offset + 1],
+        payload[type_offset + 2],
+        payload[type_offset + 3],
+        payload[type_offset + 4],
+    ]);
+    if vol <= 100 { Some(vol) } else { None }
 }
 
 #[cfg(test)]
@@ -1487,5 +1580,75 @@ mod tests {
 
         server.join().unwrap();
         assert!(!received_close.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn active_control_client_answers_legacy_challenge_and_parses_five_byte_volume_ack() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let challenge_acked = Arc::new(AtomicBool::new(false));
+        let challenge_acked_srv = Arc::clone(&challenge_acked);
+        let applied_volume = Arc::new(AtomicU32::new(80));
+        let applied_volume_srv = Arc::clone(&applied_volume);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let nonce = b"1234567890123456";
+            let expected_ack = compute_legacy_challenge_response(nonce);
+            let challenge = CommandFrame::encode(CMD_LEGACY_SAFETY_CHALLENGE, 42, nonce).unwrap();
+            stream.write_all(&challenge).unwrap();
+
+            let mut rx = Vec::new();
+            let mut tmp = [0u8; 512];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        rx.extend_from_slice(&tmp[..n]);
+                        while let Some((frame, consumed)) = CommandFrame::try_decode(&rx) {
+                            rx.drain(..consumed);
+                            match frame.command {
+                                CMD_LEGACY_SAFETY_ACK => {
+                                    if frame.sequence == 42 && frame.payload == expected_ack {
+                                        challenge_acked_srv.store(true, Ordering::Release);
+                                    }
+                                }
+                                CMD_SET_VOLUME => {
+                                    // Mirror OH2P: reject/close if 0x0029 challenge was not answered.
+                                    if !challenge_acked_srv.load(Ordering::Acquire) {
+                                        let _ = stream.shutdown(Shutdown::Both);
+                                        return;
+                                    }
+                                    let vol = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
+                                    applied_volume_srv.store(vol, Ordering::Release);
+                                    // Mirror OH2P 5-byte SetVolumeAck (status=0 + u32 BE volume).
+                                    let mut ack_payload = vec![0u8];
+                                    ack_payload.extend_from_slice(&vol.to_be_bytes());
+                                    let ack = CommandFrame::encode(
+                                        CMD_SET_VOLUME_ACK,
+                                        frame.sequence,
+                                        &ack_payload,
+                                    )
+                                    .unwrap();
+                                    let _ = stream.write_all(&ack);
+                                }
+                                CMD_CLOSE_DEVICE => return,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut client = MiPlayControlClient::connect(Ipv4Addr::LOCALHOST, port).unwrap();
+        client.set_volume(0).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        assert!(challenge_acked.load(Ordering::Acquire));
+        assert_eq!(applied_volume.load(Ordering::Acquire), 0);
+        assert_eq!(client.last_volume(), Some(0));
+        client.close();
+        server.join().unwrap();
     }
 }
