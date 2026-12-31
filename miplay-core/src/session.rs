@@ -443,6 +443,39 @@ impl MiPlayStreamEngine {
         Ok(())
     }
 
+    pub(crate) fn media_sender(&self) -> MediaSender {
+        MediaSender { shared: Arc::clone(&self.shared) }
+    }
+
+    pub fn push_adts(&self, adts: &[u8], pts_us: u64) -> Result<(), &'static str> {
+        self.media_sender().push_adts(adts, pts_us)
+    }
+
+    pub fn push_pcm16(&self, pcm: &[u8], rate: u32, pts_us: u64) -> Result<(), &'static str> {
+        self.media_sender().push_pcm16(pcm, rate, pts_us)
+    }
+
+    pub fn push_aac_eld(&self, au: &[u8], rate: u32, pts_us: u64) -> Result<(), &'static str> {
+        self.media_sender().push_aac_eld(au, rate, pts_us)
+    }
+}
+
+// Only the media state is shared. Control, thread joins and stop stay with the host engine.
+#[derive(Clone)]
+pub(crate) struct MediaSender {
+    shared: Arc<SharedState>,
+}
+
+impl MediaSender {
+    pub(crate) fn streaming(&self) -> bool {
+        self.shared.state.load(Ordering::Acquire) == EngineState::Streaming as u8
+            && !self.shared.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.streaming() && !self.shared.paused.load(Ordering::Acquire)
+    }
+
     pub fn push_adts(&self, adts: &[u8], pts_us: u64) -> Result<(), &'static str> {
         let state = self.shared.state.load(Ordering::Acquire);
         if state != EngineState::Streaming as u8 {
@@ -775,7 +808,9 @@ impl MiPlayStreamEngine {
         self.shared.wire_bytes.fetch_add(total_bytes as u64, Ordering::Relaxed);
         Ok(())
     }
+}
 
+impl MiPlayStreamEngine {
     pub fn last_error(&self) -> String {
         self.shared
             .last_error

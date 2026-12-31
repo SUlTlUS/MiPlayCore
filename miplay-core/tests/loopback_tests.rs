@@ -383,8 +383,50 @@ fn discovery_helpers_and_set_media_info_payload_match_spec() {
 }
 
 #[test]
-fn multi_room_hub_broadcasts_and_replays_history_to_late_joiner() {
-    use miplay_core::multi_room::MiPlayMultiRoomHub;
+fn live_group_session_broadcasts_one_aac_input_and_isolates_probes() {
+    use miplay_core::{group_session::MiPlayGroupSession, mpeg_ts::AAC_SILENCE_48K_STEREO as AU};
+    let connect = || {
+        let mut engine = MiPlayStreamEngine::new(
+            Ipv4Addr::LOCALHOST, false, AudioCodecPreference::AacOnly, 0,
+        );
+        engine.start(0).unwrap();
+        let (socket, buffer, _) = run_virtual_receiver_handshake(
+            engine.control_port(),
+            "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n",
+        );
+        wait_until_streaming(&engine);
+        (engine, socket, buffer)
+    };
+    let (first, mut a, mut abuf) = connect();
+    let (second, mut b, mut bbuf) = connect();
+    let mut hub = MiPlayGroupSession::default();
+    hub.attach_live(1, 0, &first, 64_000).unwrap();
+    hub.attach_live(2, 0, &second, 64_000).unwrap();
+    assert!(hub.attach_live(2, 0, &second, 0).is_err());
+    assert_eq!(hub.broadcast_live(1, &AU, 64_000, 1024, false), Ok(2));
+    assert_eq!(hub.broadcast_live(2, &AU, 64_000, 1024, false), Ok(0));
+    let a1 = read_exact_interleaved_rtp(&mut a, &mut abuf);
+    let b1 = read_exact_interleaved_rtp(&mut b, &mut bbuf);
+    assert_eq!(&a1[4..8], &b1[4..8]);
+    assert_eq!(hub.broadcast_live(2, &AU, 85_333, 1024, true), Ok(1));
+    assert_eq!(hub.broadcast_live(1, &AU, 85_333, 1024, false), Ok(1));
+    read_exact_interleaved_rtp(&mut a, &mut abuf);
+    read_exact_interleaved_rtp(&mut b, &mut bbuf);
+    assert!(hub.detach_live(1));
+    assert_eq!(hub.broadcast_live(2, &AU, 106_666, 1024, false), Ok(1));
+    read_exact_interleaved_rtp(&mut b, &mut bbuf);
+    hub.stop_all();
+    assert_eq!(hub.member_count(), 0);
+    assert_eq!(first.stats().access_units, 2);
+    assert_eq!(second.stats().access_units, 3);
+    // Detaching a sender must not terminate the host's session.
+    second.push_adts(&AU, 128_000).unwrap();
+    read_exact_interleaved_rtp(&mut b, &mut bbuf);
+}
+
+#[test]
+fn group_session_broadcasts_and_replays_history_to_late_joiner() {
+    use miplay_core::group_session::MiPlayGroupSession;
 
     let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
 
@@ -402,7 +444,7 @@ fn multi_room_hub_broadcasts_and_replays_history_to_late_joiner() {
     });
     wait_until_streaming(&e1);
 
-    let mut hub = MiPlayMultiRoomHub::new(250_000);
+    let mut hub = MiPlayGroupSession::new(250_000);
     hub.add_member(1, e1);
     let pcm = [0x34u8, 0x12, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00];
     assert_eq!(hub.broadcast_pcm16(&pcm, 48_000, 0), 1);
@@ -893,9 +935,9 @@ fn adts_normalizer_stream_parser_and_mdns_response_parser() {
 }
 
 #[test]
-fn multi_room_hub_mixed_codec_isolation_and_runtime_controls() {
+fn group_session_mixed_codec_isolation_and_runtime_controls() {
     use miplay_core::mpeg_ts::AAC_SILENCE_48K_STEREO;
-    use miplay_core::multi_room::MiPlayMultiRoomHub;
+    use miplay_core::group_session::MiPlayGroupSession;
 
     let mut e_lpcm = MiPlayStreamEngine::new(
         Ipv4Addr::LOCALHOST,
@@ -937,7 +979,7 @@ fn multi_room_hub_mixed_codec_isolation_and_runtime_controls() {
     });
     wait_until_streaming(&e_aac);
 
-    let mut hub = MiPlayMultiRoomHub::new(250_000);
+    let mut hub = MiPlayGroupSession::new(250_000);
     hub.add_member(1, e_lpcm);
     hub.add_member(2, e_aac);
 

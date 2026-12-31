@@ -15,7 +15,7 @@ use crate::control::{
 use crate::discovery::{build_mdns_ptr_query, mdns_records_to_json, parse_mdns_response};
 use crate::dlna_http::{DlnaHttpStreamServer, DlnaServerStats};
 use crate::mpeg_ts::MpegTsAudioMuxer;
-use crate::multi_room::MiPlayMultiRoomHub;
+use crate::group_session::MiPlayGroupSession;
 use crate::pcm_ring::{
     resample_pcm16_stereo, route_pcm16_stereo, ChannelRoute, PcmRingBuffer, PcmRingStats,
 };
@@ -26,7 +26,7 @@ use crate::safety::{
 };
 use crate::session::{MiPlayEngineStats, MiPlayStreamEngine};
 
-pub const MIPLAY_CORE_ABI_VERSION: u32 = 0x0001_0000;
+pub const MIPLAY_CORE_ABI_VERSION: u32 = 0x0002_0000;
 
 #[no_mangle]
 pub extern "C" fn miplay_core_version() -> u32 {
@@ -674,16 +674,57 @@ pub unsafe extern "C" fn miplay_dlna_server_destroy(handle: *mut DlnaHttpStreamS
 // --- Multi-room hub FFI ---
 
 #[no_mangle]
-pub extern "C" fn miplay_hub_create(late_join_backfill_us: u64) -> *mut MiPlayMultiRoomHub {
+pub extern "C" fn miplay_group_session_create(late_join_backfill_us: u64) -> *mut MiPlayGroupSession {
     catch_unwind(AssertUnwindSafe(|| {
-        Box::into_raw(Box::new(MiPlayMultiRoomHub::new(late_join_backfill_us)))
+        Box::into_raw(Box::new(MiPlayGroupSession::new(late_join_backfill_us)))
     }))
     .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_add_member(
-    hub: *mut MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_attach_live(
+    hub: *mut MiPlayGroupSession, id: u64, channel: u32,
+    engine: *const MiPlayStreamEngine, first_pts_us: u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if hub.is_null() || engine.is_null() { return -1; }
+        if (*hub).attach_live(id, channel, &*engine, first_pts_us).is_ok() { 0 } else { -2 }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_group_session_broadcast_live(
+    hub: *mut MiPlayGroupSession, id: u64, data: *const u8, len: usize,
+    pts_us: u64, samples: u32, private: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if hub.is_null() || data.is_null() { return -1; }
+        (*hub).broadcast_live(id, slice::from_raw_parts(data, len), pts_us, samples, private != 0)
+            .map(|n| n as i32).unwrap_or(-2)
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_group_session_detach_live(
+    hub: *mut MiPlayGroupSession, id: u64,
+) -> *mut std::thread::JoinHandle<()> {
+    catch_unwind(AssertUnwindSafe(|| {
+        if hub.is_null() { return std::ptr::null_mut(); }
+        (*hub).take_live_writer(id).map_or(std::ptr::null_mut(), |w| Box::into_raw(Box::new(w)))
+    })).unwrap_or(std::ptr::null_mut())
+}
+
+/// Consume the detach token exactly once, outside the hub lock and before engine teardown.
+#[no_mangle]
+pub unsafe extern "C" fn miplay_group_session_join_writer(writer: *mut std::thread::JoinHandle<()>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !writer.is_null() { let _ = Box::from_raw(writer).join(); }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miplay_group_session_add_member(
+    hub: *mut MiPlayGroupSession,
     member_id: u64,
     bind_ipv4_be: u32,
     advertise_v2: u32,
@@ -716,8 +757,8 @@ pub unsafe extern "C" fn miplay_hub_add_member(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_connect_member_control(
-    hub: *mut MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_connect_member_control(
+    hub: *mut MiPlayGroupSession,
     member_id: u64,
     receiver_ipv4_be: u32,
     control_port: u16,
@@ -736,7 +777,7 @@ pub unsafe extern "C" fn miplay_hub_connect_member_control(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_remove_member(hub: *mut MiPlayMultiRoomHub, member_id: u64) -> i32 {
+pub unsafe extern "C" fn miplay_group_session_remove_member(hub: *mut MiPlayGroupSession, member_id: u64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if hub.is_null() {
             return -1;
@@ -752,7 +793,7 @@ pub unsafe extern "C" fn miplay_hub_remove_member(hub: *mut MiPlayMultiRoomHub, 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_member_count(hub: *const MiPlayMultiRoomHub) -> usize {
+pub unsafe extern "C" fn miplay_group_session_member_count(hub: *const MiPlayGroupSession) -> usize {
     catch_unwind(AssertUnwindSafe(|| {
         if hub.is_null() { 0 } else { (*hub).member_count() }
     }))
@@ -760,7 +801,7 @@ pub unsafe extern "C" fn miplay_hub_member_count(hub: *const MiPlayMultiRoomHub)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_member_state(hub: *const MiPlayMultiRoomHub, member_id: u64) -> u32 {
+pub unsafe extern "C" fn miplay_group_session_member_state(hub: *const MiPlayGroupSession, member_id: u64) -> u32 {
     catch_unwind(AssertUnwindSafe(|| {
         if hub.is_null() {
             return 0;
@@ -771,8 +812,8 @@ pub unsafe extern "C" fn miplay_hub_member_state(hub: *const MiPlayMultiRoomHub,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_broadcast_adts(
-    hub: *mut MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_broadcast_adts(
+    hub: *mut MiPlayGroupSession,
     adts_ptr: *const u8,
     adts_len: usize,
     pts_us: u64,
@@ -788,8 +829,8 @@ pub unsafe extern "C" fn miplay_hub_broadcast_adts(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_broadcast_pcm16(
-    hub: *mut MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_broadcast_pcm16(
+    hub: *mut MiPlayGroupSession,
     pcm_ptr: *const u8,
     pcm_len: usize,
     sample_rate: u32,
@@ -806,7 +847,7 @@ pub unsafe extern "C" fn miplay_hub_broadcast_pcm16(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_pause_all(hub: *const MiPlayMultiRoomHub) {
+pub unsafe extern "C" fn miplay_group_session_pause_all(hub: *const MiPlayGroupSession) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !hub.is_null() {
             (*hub).pause_all();
@@ -815,7 +856,7 @@ pub unsafe extern "C" fn miplay_hub_pause_all(hub: *const MiPlayMultiRoomHub) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_resume_all(hub: *const MiPlayMultiRoomHub) {
+pub unsafe extern "C" fn miplay_group_session_resume_all(hub: *const MiPlayGroupSession) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !hub.is_null() {
             (*hub).resume_all();
@@ -824,7 +865,7 @@ pub unsafe extern "C" fn miplay_hub_resume_all(hub: *const MiPlayMultiRoomHub) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_stop_all(hub: *mut MiPlayMultiRoomHub) {
+pub unsafe extern "C" fn miplay_group_session_stop_all(hub: *mut MiPlayGroupSession) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !hub.is_null() {
             (*hub).stop_all();
@@ -833,7 +874,7 @@ pub unsafe extern "C" fn miplay_hub_stop_all(hub: *mut MiPlayMultiRoomHub) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_destroy(hub: *mut MiPlayMultiRoomHub) {
+pub unsafe extern "C" fn miplay_group_session_destroy(hub: *mut MiPlayGroupSession) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !hub.is_null() {
             drop(Box::from_raw(hub));
@@ -1315,8 +1356,8 @@ pub unsafe extern "C" fn miplay_audio_cipher_destroy(handle: *mut AudioAccessUni
 // --- Multi-room hub extended runtime FFI ---
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_update_time_offset_all(
-    hub: *const MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_update_time_offset_all(
+    hub: *const MiPlayGroupSession,
     offset_us: u64,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
@@ -1329,8 +1370,8 @@ pub unsafe extern "C" fn miplay_hub_update_time_offset_all(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_set_member_volume(
-    hub: *const MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_set_member_volume(
+    hub: *const MiPlayGroupSession,
     member_id: u64,
     volume: u32,
 ) -> i32 {
@@ -1344,8 +1385,8 @@ pub unsafe extern "C" fn miplay_hub_set_member_volume(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miplay_hub_get_member_stats(
-    hub: *const MiPlayMultiRoomHub,
+pub unsafe extern "C" fn miplay_group_session_get_member_stats(
+    hub: *const MiPlayGroupSession,
     member_id: u64,
     out_stats: *mut MiPlayEngineStats,
 ) -> i32 {

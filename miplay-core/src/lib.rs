@@ -7,7 +7,7 @@ pub mod dlna_http;
 pub mod ffi;
 pub mod history;
 pub mod mpeg_ts;
-pub mod multi_room;
+pub mod group_session;
 pub mod nearby;
 pub mod pcm_ring;
 pub mod rtsp;
@@ -44,7 +44,7 @@ pub use mpeg_ts::{
     should_include_program_tables, write_adts_header, AdtsStreamParser, MpegTsAudioMuxer,
     RtpTcpPacketizer, AAC_SILENCE_48K_STEREO, DEFAULT_SSRC,
 };
-pub use multi_room::MiPlayMultiRoomHub;
+pub use group_session::MiPlayGroupSession;
 pub use nearby::{
     ble_advertisement_to_json, build_mibeacon_service_data, estimate_ble_distance_meters,
     parse_ble_advertisement, uwb_is_pointed_at, BleAdvSource, BleNearbyAdvertisement,

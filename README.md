@@ -51,6 +51,16 @@
 | DLNA 兼容音频流服务 | 🧪 | 为非 MiPlay 设备提供基础流媒体回落能力 |
 | 近场发现与交接状态机 | 🧪 | 已内置蓝牙 / UWB / 点对点连接相关的纯协议状态机，需由宿主提供硬件适配 |
 
+## 接入已协商的多音箱会话
+
+从 ABI 2.0 起，组会话接口统一使用 `miplay_group_session_*` 前缀。客户端和动态库须一起更新。
+
+宿主可在完成握手和静音预热后，通过 `MiPlayGroupSession::attach_live` 注册已有的流。每个成员使用唯一 ID，并传入声道路由标识和下一帧的 PTS（微秒）。同一 Hub 应仅用于同一个音源。音量、暂停、元数据和关闭操作仍由原会话管理。
+
+- 每个成员通过 `broadcast_live` 提交音频帧、PTS 和每声道采样数。同路由、编码、采样率和协议版本的成员共享首个活跃输入。备用输入在原输入暂停、退出或超过 100 毫秒没有提交时接替。将延迟探测帧标记为 `private` 后，只有指定的音箱会收到该帧。
+- 每个接收端有独立的三帧发送队列，满时丢弃新帧。返回值为成功入队的成员数，备用输入返回 0 属于正常情况。已预热的成员直接跟随实时流，不额外重放历史。
+- 使用 C ABI 时，串行调用同一个 Hub 的 `miplay_group_session_attach_live`、`miplay_group_session_broadcast_live` 与 `miplay_group_session_detach_live`。退出时将 detach 返回的非空句柄在锁外传给 `miplay_group_session_join_writer` 一次，再销毁原会话。全部成员退出后销毁 Hub。
+
 ## 构建与测试
 
 前置要求：安装稳定版 Rust 工具链（`rustc` / `cargo`）。
