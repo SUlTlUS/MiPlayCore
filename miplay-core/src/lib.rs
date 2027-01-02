@@ -13,6 +13,7 @@ pub mod pcm_ring;
 pub mod rtsp;
 pub mod safety;
 pub mod session;
+pub mod timeline;
 
 pub use audio_formats::{AudioCodecPreference, AudioEncodeType, AudioFormats, NegotiatedAudioFormat};
 pub use clock_sync::{
@@ -44,7 +45,9 @@ pub use mpeg_ts::{
     should_include_program_tables, write_adts_header, AdtsStreamParser, MpegTsAudioMuxer,
     RtpTcpPacketizer, AAC_SILENCE_48K_STEREO, DEFAULT_SSRC,
 };
-pub use group_session::MiPlayGroupSession;
+pub use group_session::{
+    MemberSyncState, MiPlayGroupSession, ReanchorPlan, SyncBroadcastReport, SyncDropReason,
+};
 pub use nearby::{
     ble_advertisement_to_json, build_mibeacon_service_data, estimate_ble_distance_meters,
     parse_ble_advertisement, uwb_is_pointed_at, BleAdvSource, BleNearbyAdvertisement,
@@ -68,4 +71,9 @@ pub use safety::{
     SafetyDataSessionCipher, SafetyEnvelope, SafetyHashAlgorithm, SafetyInfoAck, SafetyInfoOffer,
     SafetyInfoSelection,
 };
-pub use session::{EngineState, MiPlayEngineStats, MiPlayStreamEngine};
+pub use session::{monotonic_clock_us, EngineState, MiPlayEngineStats, MiPlayStreamEngine};
+pub use timeline::{
+    compute_target_playout_us, EpochAnchor, PlayoutAnchor, PlayoutAnchorResolution,
+    PlayoutTimeline, PreparedAnchor, SourceFrameMeta, TimelineError,
+    DEFAULT_TIMELINE_RING_CAPACITY, MAX_SAFE_PTS_US,
+};
