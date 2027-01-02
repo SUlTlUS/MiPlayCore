@@ -2471,3 +2471,3338 @@ fn loopback_v2_lpcm_rechunks_mismatched_frame_sizes_to_au0_config_size() {
     rx.join().unwrap();
     engine.stop();
 }
+
+// ============================================================================
+// Unified Playout Timeline & Gated Reanchor End-to-End Wire Loopback Tests
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct CapturedWireFrame {
+    wire_time_offset_us: u64,
+    wire_pts_us: u64,
+    source_sample: u64,
+}
+
+struct WireTimelineReceiver {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    frames: std::sync::Arc<std::sync::Mutex<Vec<CapturedWireFrame>>>,
+    time_offsets: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl WireTimelineReceiver {
+    fn snapshot_frames(&self) -> Vec<CapturedWireFrame> {
+        self.frames.lock().unwrap().clone()
+    }
+
+    fn wait_for_frame_count(&self, min_count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.frames.lock().unwrap().len() >= min_count {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "timed out waiting for {} wire frames (got {})",
+            min_count,
+            self.frames.lock().unwrap().len()
+        );
+    }
+
+    fn wait_for_time_offset(&self, expected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.time_offsets.lock().unwrap().last() == Some(&expected) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "timed out waiting for wire TIME_OFFSET={} (history={:?})",
+            expected,
+            *self.time_offsets.lock().unwrap()
+        );
+    }
+
+    fn stop_and_collect(mut self) -> (Vec<CapturedWireFrame>, Vec<u64>) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let frames = self.frames.lock().unwrap().clone();
+        let offsets = self.time_offsets.lock().unwrap().clone();
+        (frames, offsets)
+    }
+}
+
+impl Drop for WireTimelineReceiver {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn decode_wire_pes_pts_90khz(b: &[u8]) -> u64 {
+    (((b[0] as u64 >> 1) & 0x07) << 30)
+        | ((b[1] as u64) << 22)
+        | (((b[2] as u64 >> 1) & 0x7F) << 15)
+        | ((b[3] as u64) << 7)
+        | ((b[4] as u64 >> 1) & 0x7F)
+}
+
+fn make_tagged_adts_frame(source_sample: u64) -> [u8; 15] {
+    let mut frame = [0u8; 15];
+    miplay_core::mpeg_ts::write_adts_header(&mut frame, 15, 48_000).unwrap();
+    frame[7..15].copy_from_slice(&source_sample.to_be_bytes());
+    frame
+}
+
+fn make_tagged_v2_lpcm_frame(source_sample: u64, samples: usize) -> Vec<u8> {
+    let mut pcm = vec![0u8; samples * 4];
+    pcm[0..8].copy_from_slice(&source_sample.to_be_bytes());
+    pcm
+}
+
+fn spawn_wire_timeline_engine(
+    v2_lpcm: bool,
+    initial_time_offset_us: u64,
+) -> (MiPlayStreamEngine, WireTimelineReceiver) {
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        v2_lpcm,
+        if v2_lpcm {
+            AudioCodecPreference::AutoPreferLowLatency
+        } else {
+            AudioCodecPreference::AacOnly
+        },
+        initial_time_offset_us,
+    );
+    if v2_lpcm {
+        engine.set_media_encryption_enabled(false);
+    }
+    engine.start(0).unwrap();
+    let port = engine.control_port();
+    let m3 = if v2_lpcm {
+        "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n"
+    } else {
+        "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n"
+    };
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_rx = std::sync::Arc::clone(&stop);
+    let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let frames_rx = std::sync::Arc::clone(&frames);
+    let time_offsets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let offsets_rx = std::sync::Arc::clone(&time_offsets);
+
+    let handle = thread::spawn(move || {
+        let (mut sock, mut buf, initial_to) = handshake_capturing_initial_time_offset(port, m3);
+        let mut active_time_offset = initial_to;
+        offsets_rx.lock().unwrap().push(active_time_offset);
+
+        sock.set_read_timeout(Some(Duration::from_millis(15))).unwrap();
+        let mut tmp = [0u8; 8192];
+        while !stop_rx.load(std::sync::atomic::Ordering::Acquire) {
+            while !buf.is_empty() {
+                if buf[0] == 0x24 {
+                    if buf.len() < 4 {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                    if buf.len() < 4 + len {
+                        break;
+                    }
+                    let rtp = &buf[4..4 + len];
+                    if rtp.len() >= 12 {
+                        for pkt in rtp[12..].chunks_exact(188) {
+                            let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                            let pusi = (pkt[1] & 0x40) != 0;
+                            if pid == 0x1100 && pusi {
+                                let afc = (pkt[3] >> 4) & 0x03;
+                                let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                                if off + 16 <= 188 && pkt[off..off + 3] == [0, 0, 1] {
+                                    let pts_90k = decode_wire_pes_pts_90khz(&pkt[off + 9..off + 14]);
+                                    let wire_pts_us = (pts_90k as u128 * 1_000_000 / 90_000) as u64;
+                                    let hdr_len = pkt[off + 8] as usize;
+                                    let payload_off = off + 9 + hdr_len;
+                                    let source_sample = if v2_lpcm {
+                                        if payload_off + 2 <= 188 && pkt[payload_off] == 0xFF {
+                                            let tag_off = if pkt[payload_off + 1] == 0x03 {
+                                                payload_off + 2 + 14 + 16
+                                            } else {
+                                                payload_off + 2 + 16
+                                            };
+                                            if tag_off + 8 <= 188 {
+                                                u64::from_be_bytes(
+                                                    pkt[tag_off..tag_off + 8].try_into().unwrap(),
+                                                )
+                                            } else {
+                                                0
+                                            }
+                                        } else {
+                                            0
+                                        }
+                                    } else if payload_off + 15 <= 188 {
+                                        u64::from_be_bytes(
+                                            pkt[payload_off + 7..payload_off + 15].try_into().unwrap(),
+                                        )
+                                    } else {
+                                        0
+                                    };
+                                    frames_rx.lock().unwrap().push(CapturedWireFrame {
+                                        wire_time_offset_us: active_time_offset,
+                                        wire_pts_us,
+                                        source_sample,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    buf.drain(..4 + len);
+                } else if let Some((msg, consumed)) = RtspMessage::try_decode(&buf) {
+                    buf.drain(..consumed);
+                    if msg.start_line.starts_with("TIME_OFFSET ") {
+                        if let Some(to_str) = msg.get_header("TimeOffset") {
+                            if let Ok(v) = to_str.trim().parse::<u64>() {
+                                active_time_offset = v;
+                                offsets_rx.lock().unwrap().push(v);
+                            }
+                        }
+                    } else if msg.start_line.starts_with("SET_PARAMETER ") {
+                        let body = String::from_utf8_lossy(&msg.body);
+                        for line in body.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("wfd_timeoffset") {
+                                    if let Ok(parsed) = v.trim().parse::<u64>() {
+                                        active_time_offset = parsed;
+                                        offsets_rx.lock().unwrap().push(parsed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cseq) = msg.cseq() {
+                        let ack = format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", cseq);
+                        let _ = sock.write_all(ack.as_bytes());
+                    }
+                } else {
+                    break;
+                }
+            }
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    wait_until_streaming(&engine);
+    (
+        engine,
+        WireTimelineReceiver {
+            stop,
+            frames,
+            time_offsets,
+            handle: Some(handle),
+        },
+    )
+}
+
+#[test]
+fn loopback_sync_timeline_different_prewarm_and_late_join_align_wire_playout_deadline() {
+    use miplay_core::{
+        MemberSyncState, MiPlayGroupSession, PlayoutAnchorResolution, SourceFrameMeta,
+    };
+
+    // Member A (AAC): starts first with TIME_OFFSET ~= mono + 250ms, pre-warm first_pts = 64_000.
+    let (mut e_a, rx_a) = spawn_wire_timeline_engine(false, 250_000);
+    let o_a = e_a.clock_anchor().0;
+    let base_cap = o_a + 64_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e_a, 64_000).unwrap();
+
+    // Stream 4 frames (s = 0..3072) to Member A before late joiners arrive.
+    for i in 0..4u64 {
+        let s = i * 1_024;
+        let au = make_tagged_adts_frame(s);
+        let rep = hub
+            .broadcast_live_synced(
+                1,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: s,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + i * 21_333),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 1);
+        assert!(rep.reanchor_plans.is_empty());
+        rx_a.wait_for_frame_count((i + 1) as usize);
+    }
+
+    // Late joiner B (AAC): DIFFERENT TIME_OFFSET shifted +500ms ahead (forces gated reanchor)
+    // AND DIFFERENT pre-warm starting point (first_pts = 213_333).
+    let (mut e_b, rx_b) = spawn_wire_timeline_engine(false, o_a + 500_000);
+    let plan_b = hub
+        .attach_live_synced(2, 0, &e_b, 213_333)
+        .unwrap()
+        .expect("late joiner B with shifted TIME_OFFSET must emit gated ReanchorPlan");
+    assert_eq!(plan_b.member_id, 2);
+    assert_eq!(plan_b.target_pts_us, 213_333);
+    assert_eq!(hub.member_sync_state(2), Some(MemberSyncState::PendingReanchor(plan_b)));
+
+    // Late joiner C (AAC): DIFFERENT TIME_OFFSET shifted -120ms behind (direct PTS mapping, NO reanchor!),
+    // AND DIFFERENT pre-warm starting point (first_pts = 42_666).
+    let (mut e_c, rx_c) = spawn_wire_timeline_engine(false, o_a - 120_000);
+    assert_eq!(hub.attach_live_synced(3, 0, &e_c, 42_666).unwrap(), None);
+    assert_eq!(hub.member_sync_state(3), Some(MemberSyncState::Aligned));
+
+    // Cross-route late joiner D (V2 LPCM 48 kHz): independent route covering the same source samples!
+    let (mut e_d, rx_d) = spawn_wire_timeline_engine(true, o_a - 80_000);
+    assert_eq!(hub.attach_live_synced(4, 0, &e_d, 20_000).unwrap(), None);
+
+    // While B is gated (PendingReanchor), broadcast frames 4 & 5:
+    // A & C receive uninterrupted; B MUST receive 0 stale-offset frames!
+    for i in 4..6u64 {
+        let s = i * 1_024;
+        let au = make_tagged_adts_frame(s);
+        let rep = hub
+            .broadcast_live_synced(
+                1,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: s,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + i * 21_333),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 2, "A and C must stay uninterrupted while B is gated");
+        assert_eq!(rep.suppressed_gated, 1, "B must stay gated");
+        assert!(rep.reanchor_plans.is_empty(), "must not spam duplicate plans while B is in flight");
+        rx_a.wait_for_frame_count((i + 1) as usize);
+        rx_c.wait_for_frame_count((i - 3) as usize);
+    }
+    assert_eq!(rx_b.snapshot_frames().len(), 0, "no stale-offset frames may leak to gated B");
+
+    // Host performs RTSP TIME_OFFSET update OUTSIDE the group lock, awaits real 200 OK ACK, then confirms!
+    e_b.update_time_offset_us(plan_b.required_time_offset_us).unwrap();
+    rx_b.wait_for_time_offset(plan_b.required_time_offset_us);
+    let acked_b = e_b
+        .wait_for_time_offset_ack(plan_b.base_commit_seq, Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(acked_b, plan_b.required_time_offset_us);
+    hub.confirm_member_reanchor(2, plan_b.generation, plan_b.required_time_offset_us)
+        .unwrap();
+    assert_eq!(hub.member_sync_state(2), Some(MemberSyncState::Aligned));
+
+    // Now broadcast frames 6, 7, 8 on AAC route AND on cross-route V2 LPCM route for identical `s`.
+    for i in 6..9u64 {
+        let s = i * 1_024;
+        let meta = SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: s,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + i * 21_333),
+        };
+        let au = make_tagged_adts_frame(s);
+        let rep_aac = hub.broadcast_live_synced(1, &au, meta, false).unwrap();
+        assert_eq!(rep_aac.delivered, 3);
+        assert_eq!(rep_aac.suppressed_gated, 0);
+
+        let pcm = make_tagged_v2_lpcm_frame(s, 1_024);
+        let rep_lpcm = hub.broadcast_live_synced(4, &pcm, meta, false).unwrap();
+        assert_eq!(rep_lpcm.delivered, 1);
+        rx_a.wait_for_frame_count((i + 1) as usize);
+        rx_b.wait_for_frame_count((i - 5) as usize);
+        rx_c.wait_for_frame_count((i - 3) as usize);
+        rx_d.wait_for_frame_count((i - 5) as usize);
+    }
+
+    // Check timeline resolution reports Active for latest frame.
+    let latest_t = hub.timeline().latest().unwrap().target_playout_us;
+    assert!(matches!(
+        hub.resolve_playout_anchor(latest_t, 0),
+        PlayoutAnchorResolution::Active(_)
+    ));
+
+    hub.stop_all();
+    let (fa, _) = rx_a.stop_and_collect();
+    let (fb, _) = rx_b.stop_and_collect();
+    let (fc, _) = rx_c.stop_and_collect();
+    let (fd, _) = rx_d.stop_and_collect();
+    e_a.stop();
+    e_b.stop();
+    e_c.stop();
+    e_d.stop();
+
+    // Verify Member A's wire PTS stayed continuous across the whole stream (9 frames, no rewind).
+    assert_eq!(fa.len(), 9);
+    for w in fa.windows(2) {
+        assert!(w[1].wire_pts_us > w[0].wire_pts_us);
+    }
+
+    // Verify all 4 members share identical physical playout deadline `O_i + P_i(s)` within <= 100 us
+    // despite having DIFFERENT `TIME_OFFSET` and DIFFERENT `PTS`!
+    for s in [6 * 1_024u64, 7 * 1_024, 8 * 1_024] {
+        let a = fa.iter().find(|f| f.source_sample == s).expect("A missing sample");
+        let b = fb.iter().find(|f| f.source_sample == s).expect("B missing sample");
+        let c = fc.iter().find(|f| f.source_sample == s).expect("C missing sample");
+        let d = fd.iter().find(|f| f.source_sample == s).expect("D missing sample");
+
+        // Prove members do NOT require equal TIME_OFFSET or equal PTS!
+        assert_ne!(a.wire_time_offset_us, b.wire_time_offset_us);
+        assert_ne!(a.wire_time_offset_us, c.wire_time_offset_us);
+        assert_ne!(a.wire_pts_us, b.wire_pts_us);
+        assert_ne!(a.wire_pts_us, c.wire_pts_us);
+
+        let da = a.wire_time_offset_us + a.wire_pts_us;
+        let db = b.wire_time_offset_us + b.wire_pts_us;
+        let dc = c.wire_time_offset_us + c.wire_pts_us;
+        let dd = d.wire_time_offset_us + d.wire_pts_us;
+
+        assert!(da.abs_diff(db) <= 20, "A vs B deadline mismatch at s={s}: {da} vs {db}");
+        assert!(da.abs_diff(dc) <= 20, "A vs C deadline mismatch at s={s}: {da} vs {dc}");
+        assert!(da.abs_diff(dd) <= 20, "A vs D (cross-route V2 LPCM) mismatch at s={s}: {da} vs {dd}");
+    }
+}
+
+#[test]
+fn loopback_sync_timeline_pause_resume_gated_reanchor_and_failed_rollback() {
+    use miplay_core::{MemberSyncState, MiPlayGroupSession, SourceFrameMeta};
+
+    let (mut e_a, rx_a) = spawn_wire_timeline_engine(false, 250_000);
+    let (mut e_b, rx_b) = spawn_wire_timeline_engine(false, 250_000);
+    let o_a = e_a.clock_anchor().0;
+    let o_b = e_b.clock_anchor().0;
+    let base_cap = o_a.max(o_b) + 64_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e_a, 64_000).unwrap();
+    hub.attach_live(2, 0, &e_b, 64_000).unwrap();
+
+    // Broadcast 3 initial frames to both A and B.
+    for i in 0..3u64 {
+        let s = i * 1_024;
+        let au = make_tagged_adts_frame(s);
+        let rep = hub
+            .broadcast_live_synced(
+                1,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: s,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + i * 21_333),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 2);
+        rx_a.wait_for_frame_count((i + 1) as usize);
+        rx_b.wait_for_frame_count((i + 1) as usize);
+    }
+
+    // Pause ONLY Member B while A keeps playing.
+    e_b.pause().unwrap();
+    for i in 3..6u64 {
+        let s = i * 1_024;
+        let au = make_tagged_adts_frame(s);
+        let rep = hub
+            .broadcast_live_synced(
+                1,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: s,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + i * 21_333),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 1, "only A should receive while B is paused");
+        rx_a.wait_for_frame_count((i + 1) as usize);
+    }
+    assert_eq!(rx_b.snapshot_frames().len(), 3, "paused B must receive 0 frames");
+
+    // Sleep 260ms so real monotonic_us() advances past T(6) - next_pts_B, ensuring
+    // engine_b.resume() sends a shifted wfd_timeoffset that forces gated reanchor!
+    thread::sleep(Duration::from_millis(260));
+    let seq_before_resume = e_b.time_offset_commit_seq();
+    e_b.resume().unwrap();
+    let resumed_offset = e_b
+        .wait_for_time_offset_ack(seq_before_resume, Duration::from_secs(2))
+        .unwrap();
+    rx_b.wait_for_time_offset(resumed_offset);
+
+    // Frame 6: Core observes B's updated committed_time_offset_us from MediaSender, sees it would
+    // rewind PTS below next_pts_B, and gates B with a ReanchorPlan (0 stale-offset frames leaked!).
+    let au6 = make_tagged_adts_frame(6 * 1_024);
+    let rep6 = hub
+        .broadcast_live_synced(
+            1,
+            &au6,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 6 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 6 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep6.delivered, 1);
+    assert_eq!(rep6.suppressed_gated, 1);
+    assert_eq!(rep6.reanchor_plans.len(), 1);
+    let plan1 = rep6.reanchor_plans[0];
+    assert_eq!(plan1.member_id, 2);
+
+    // Simulate failed RTSP control I/O -> abort reanchor -> B stays safely suppressed, A unaffected!
+    hub.abort_member_reanchor(2, plan1.generation).unwrap();
+    assert_eq!(
+        hub.member_sync_state(2),
+        Some(MemberSyncState::ReanchorFailed { last_generation: plan1.generation })
+    );
+    let au7 = make_tagged_adts_frame(7 * 1_024);
+    let rep7 = hub
+        .broadcast_live_synced(
+            1,
+            &au7,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 7 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 7 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep7.delivered, 1);
+    assert_eq!(rep7.suppressed_gated, 1);
+    rx_a.wait_for_frame_count(8);
+    assert_eq!(rx_b.snapshot_frames().len(), 3, "aborted B must remain safely suppressed");
+
+    // Now recover B: retry alignment -> get fresh plan2 (higher generation) -> apply + confirm!
+    hub.retry_member_alignment(2).unwrap();
+    let plan2 = hub
+        .plan_member_alignment(2)
+        .unwrap()
+        .expect("retried B must produce fresh ReanchorPlan");
+    assert!(plan2.generation > plan1.generation);
+    e_b.update_time_offset_us(plan2.required_time_offset_us).unwrap();
+    rx_b.wait_for_time_offset(plan2.required_time_offset_us);
+    let acked_b2 = e_b
+        .wait_for_time_offset_ack(plan2.base_commit_seq, Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(acked_b2, plan2.required_time_offset_us);
+    hub.confirm_member_reanchor(2, plan2.generation, plan2.required_time_offset_us)
+        .unwrap();
+
+    // Post-confirm frames 8 & 9 align cleanly on wire with A!
+    for i in 8..10u64 {
+        let s = i * 1_024;
+        let au = make_tagged_adts_frame(s);
+        let rep = hub
+            .broadcast_live_synced(
+                1,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: s,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + i * 21_333),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 2);
+    }
+    rx_a.wait_for_frame_count(10);
+    rx_b.wait_for_frame_count(5);
+
+    hub.stop_all();
+    let (fa, _) = rx_a.stop_and_collect();
+    let (fb, _) = rx_b.stop_and_collect();
+    e_a.stop();
+    e_b.stop();
+
+    // Zero frames on B ever carried the stale intermediate resumed_offset!
+    assert!(
+        fb.iter().all(|f| f.wire_time_offset_us != resumed_offset),
+        "stale resumed TIME_OFFSET leaked into media frame: {fb:?}"
+    );
+    // B's wire PTS never rewound across pause/resume/reanchor!
+    for w in fb.windows(2) {
+        assert!(w[1].wire_pts_us >= w[0].wire_pts_us, "B PTS rewound: {:?} -> {:?}", w[0], w[1]);
+    }
+    // Post-confirm frames match A's physical deadline within <= 20 us.
+    for s in [8 * 1_024u64, 9 * 1_024] {
+        let a = fa.iter().find(|f| f.source_sample == s).unwrap();
+        let b = fb.iter().find(|f| f.source_sample == s).unwrap();
+        let da = a.wire_time_offset_us + a.wire_pts_us;
+        let db = b.wire_time_offset_us + b.wire_pts_us;
+        assert!(da.abs_diff(db) <= 20, "post-resume deadline mismatch at s={s}: {da} vs {db}");
+    }
+}
+
+#[test]
+fn loopback_sync_timeline_primary_failover_monotonic_and_continuous() {
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta, SyncDropReason};
+
+    let (mut e1, rx1) = spawn_wire_timeline_engine(false, 250_000);
+    let (mut e2, rx2) = spawn_wire_timeline_engine(false, 250_000);
+    let (mut e3, rx3) = spawn_wire_timeline_engine(false, 250_000);
+
+    let max_o = e1.clock_anchor().0.max(e2.clock_anchor().0).max(e3.clock_anchor().0);
+    let base_cap = max_o + 80_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e1, 64_000).unwrap();
+    hub.attach_live(2, 0, &e2, 64_000).unwrap();
+    hub.attach_live(3, 0, &e3, 64_000).unwrap();
+
+    // Primary (1) broadcasts frames 0, 1, 2 (covering [0, 3072)).
+    for i in 0..3u64 {
+        let s = i * 1_024;
+        let au = make_tagged_adts_frame(s);
+        let meta = SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: s,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + i * 21_333),
+        };
+        let rep = hub.broadcast_live_synced(1, &au, meta, false).unwrap();
+        assert_eq!(rep.delivered, 3);
+        // Hot backup (2) is suppressed while primary is active.
+        let sup = hub.broadcast_live_synced(2, &au, meta, false).unwrap();
+        assert_eq!(sup.delivered, 0);
+        assert_eq!(sup.dropped_reason, Some(SyncDropReason::BackupSuppressed));
+        rx2.wait_for_frame_count((i + 1) as usize);
+        rx3.wait_for_frame_count((i + 1) as usize);
+    }
+
+    // Primary disconnects/detaches -> out-of-lock writer join.
+    let w1 = hub.take_live_writer(1).unwrap();
+    w1.join().unwrap();
+
+    // Backup attempts stale/overlapping intervals before monotonic boundary 3072 -> ALL dropped!
+    for stale_s in [1_024u64, 2_048, 2_560] {
+        let au = make_tagged_adts_frame(stale_s);
+        let rep = hub
+            .broadcast_live_synced(
+                2,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: stale_s,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + 64_000),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 0);
+        assert_eq!(rep.dropped_reason, Some(SyncDropReason::OverlappingOrStaleInterval));
+    }
+
+    // Backup takes over cleanly at exact monotonic boundary s = 3072 (gap == 0).
+    let au3 = make_tagged_adts_frame(3_072);
+    let rep3 = hub
+        .broadcast_live_synced(
+            2,
+            &au3,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 3_072,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 64_000),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep3.delivered, 2);
+    assert_eq!(rep3.gap_samples, 0);
+
+    // Backup then experiences a real 1024-sample gap -> submits s = 5120 (gap == 1024, NOT masked!).
+    let au5 = make_tagged_adts_frame(5_120);
+    let rep5 = hub
+        .broadcast_live_synced(
+            2,
+            &au5,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 5_120,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 106_666),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep5.delivered, 2);
+    assert_eq!(rep5.gap_samples, 1_024);
+
+    rx3.wait_for_frame_count(5);
+    rx2.wait_for_frame_count(5);
+
+    hub.stop_all();
+    let _ = rx1.stop_and_collect();
+    let (f2, _) = rx2.stop_and_collect();
+    let (f3, _) = rx3.stop_and_collect();
+    e1.stop();
+    e2.stop();
+    e3.stop();
+
+    assert_eq!(
+        f3.iter().map(|f| f.source_sample).collect::<Vec<_>>(),
+        vec![0, 1_024, 2_048, 3_072, 5_120]
+    );
+    // Exact continuous playout across failover boundary (2048 -> 3072 = 21_334 us)
+    // and exact unmasked gap (3072 -> 5120 = 42_667 us).
+    let d_2048 = f3[2].wire_time_offset_us + f3[2].wire_pts_us;
+    let d_3072 = f3[3].wire_time_offset_us + f3[3].wire_pts_us;
+    let d_5120 = f3[4].wire_time_offset_us + f3[4].wire_pts_us;
+    assert!((d_3072 - d_2048).abs_diff(21_333) <= 20);
+    assert!((d_5120 - d_3072).abs_diff(42_667) <= 20);
+    // Backup (2) and Listener (3) stayed mutually aligned throughout failover.
+    for (a, b) in f2.iter().zip(f3.iter()) {
+        assert_eq!(a.source_sample, b.source_sample);
+        let da = a.wire_time_offset_us + a.wire_pts_us;
+        let db = b.wire_time_offset_us + b.wire_pts_us;
+        assert!(da.abs_diff(db) <= 20);
+    }
+}
+
+#[test]
+fn loopback_zero_ms_passthrough_regression_unchanged() {
+    use miplay_core::{
+        MemberSyncState, MiPlayGroupSession, PlayoutAnchorResolution, SourceFrameMeta,
+    };
+
+    let (mut e1, rx1) = spawn_wire_timeline_engine(false, 0);
+    let (mut e2, rx2) = spawn_wire_timeline_engine(false, 0);
+
+    let mut hub = MiPlayGroupSession::default();
+    assert!(!hub.is_sync_timeline_enabled());
+    // Explicitly configuring 0 ms keeps unsynchronized direct pass-through.
+    hub.enable_sync_timeline(0);
+    assert!(!hub.is_sync_timeline_enabled());
+    assert_eq!(
+        hub.resolve_playout_anchor(1_000_000_000, 0),
+        PlayoutAnchorResolution::Unsynchronized
+    );
+
+    assert_eq!(hub.attach_live_synced(1, 0, &e1, 64_000).unwrap(), None);
+    assert_eq!(hub.attach_live_synced(2, 0, &e2, 96_000).unwrap(), None);
+    assert_eq!(hub.member_sync_state(1), Some(MemberSyncState::Unsynchronized));
+    assert_eq!(hub.member_sync_state(2), Some(MemberSyncState::Unsynchronized));
+
+    // Legacy broadcast_live works untouched.
+    let au0 = make_tagged_adts_frame(0);
+    assert_eq!(hub.broadcast_live(1, &au0, 0, 1_024, false), Ok(2));
+
+    // broadcast_live_synced with 0 ms delay passes directly through without gating or reanchor plans.
+    let au1 = make_tagged_adts_frame(1_024);
+    let rep = hub
+        .broadcast_live_synced(
+            1,
+            &au1,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: None,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep.delivered, 2);
+    assert_eq!(rep.suppressed_gated, 0);
+    assert!(rep.reanchor_plans.is_empty());
+    assert!(rep.timeline_anchor.is_none());
+    assert_eq!(
+        hub.resolve_playout_anchor(1_000_000_000, 0),
+        PlayoutAnchorResolution::Unsynchronized
+    );
+
+    rx1.wait_for_frame_count(2);
+    rx2.wait_for_frame_count(2);
+
+    hub.stop_all();
+    let (f1, _) = rx1.stop_and_collect();
+    let (f2, _) = rx2.stop_and_collect();
+    e1.stop();
+    e2.stop();
+
+    assert_eq!(f1[0].wire_time_offset_us, 0);
+    assert_eq!(f2[0].wire_time_offset_us, 0);
+    assert!(f1[0].wire_pts_us.abs_diff(64_000) <= 20);
+    assert!(f2[0].wire_pts_us.abs_diff(96_000) <= 20);
+    assert!(f1[1].wire_pts_us > f1[0].wire_pts_us);
+    assert!(f2[1].wire_pts_us > f2[0].wire_pts_us);
+}
+
+#[test]
+fn loopback_sync_timeline_standard_wfd_lpcm_and_v2_rechunk_preserve_wire_playout_deadline() {
+    // [F1] regression:
+    // 1. Standard WFD LPCM (non-V2, 320..=1920B chunking) with non-zero pre-warm PTS, late join,
+    //    and a dropped/gap frame preserves `O + P_wire ≈ T(s)` on EVERY emitted chunk (never
+    //    overwritten by `wfd_lpcm_samples_sent`) and updates `member_last_pts_us` to match chunks.
+    // 2. V2 LPCM mismatched-size rechunking (4096B AU0 followed by 2048B half-frames) preserves
+    //    `O + P_wire ≈ T(s)` on both MPEG-TS PES PTS and V2 header `pts_us`.
+    // 3. LPCM byte-length vs `meta.sample_count` mismatch is rejected cleanly.
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta};
+
+    // Helper: spawn a standard (non-V2) WFD LPCM engine + wire PES PTS collector.
+    let spawn_std_wfd_lpcm = |initial_to: u64| -> (
+        MiPlayStreamEngine,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        thread::JoinHandle<()>,
+    ) {
+        let mut eng = MiPlayStreamEngine::new(
+            Ipv4Addr::LOCALHOST,
+            false,
+            AudioCodecPreference::LpcmPreferred,
+            initial_to,
+        );
+        eng.start(0).unwrap();
+        let port = eng.control_port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_rx = std::sync::Arc::clone(&stop);
+        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let chunks_rx = std::sync::Arc::clone(&chunks);
+        let m3 = "wfd_audio_codecs: LPCM 00000002 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+
+        let h = thread::spawn(move || {
+            let (mut sock, mut buf, initial_wire_to) = handshake_capturing_initial_time_offset(port, m3);
+            let mut active_to = initial_wire_to;
+            sock.set_read_timeout(Some(Duration::from_millis(15))).unwrap();
+            let mut tmp = [0u8; 8192];
+            while !stop_rx.load(std::sync::atomic::Ordering::Acquire) {
+                while !buf.is_empty() {
+                    if buf[0] == 0x24 {
+                        if buf.len() < 4 {
+                            break;
+                        }
+                        let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                        if buf.len() < 4 + len {
+                            break;
+                        }
+                        let rtp = &buf[4..4 + len];
+                        if rtp.len() >= 12 {
+                            for pkt in rtp[12..].chunks_exact(188) {
+                                let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                                let pusi = (pkt[1] & 0x40) != 0;
+                                if pid == 0x1100 && pusi {
+                                    let afc = (pkt[3] >> 4) & 0x03;
+                                    let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                                    if off + 16 <= 188 && pkt[off..off + 3] == [0, 0, 1] {
+                                        let pts_90k = decode_wire_pes_pts_90khz(&pkt[off + 9..off + 14]);
+                                        let wire_pts_us =
+                                            (pts_90k as u128 * 1_000_000 / 90_000) as u64;
+                                        chunks_rx.lock().unwrap().push((active_to, wire_pts_us));
+                                    }
+                                }
+                            }
+                        }
+                        buf.drain(..4 + len);
+                    } else if let Some((msg, consumed)) = RtspMessage::try_decode(&buf) {
+                        buf.drain(..consumed);
+                        if msg.start_line.starts_with("TIME_OFFSET ") {
+                            if let Some(v) = msg.get_header("TimeOffset").and_then(|s| s.trim().parse::<u64>().ok()) {
+                                active_to = v;
+                            }
+                        }
+                        if let Some(cseq) = msg.cseq() {
+                            let _ = sock.write_all(
+                                format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", cseq).as_bytes(),
+                            );
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        wait_until_streaming(&eng);
+        (eng, stop, chunks, h)
+    };
+
+    let (mut e_wfd, stop_wfd, chunks_wfd, h_wfd) = spawn_std_wfd_lpcm(250_000);
+    let o_wfd = e_wfd.clock_anchor().0;
+    // Non-zero pre-warm tail (213_333 us) on standard WFD LPCM!
+    let base_cap = o_wfd + 213_333 - 250_000;
+
+    // Also attach a V2 LPCM engine on a separate route to test mismatched-size rechunking!
+    let (mut e_v2, rx_v2) = spawn_wire_timeline_engine(true, o_wfd - 40_000);
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e_wfd, 213_333).unwrap();
+    hub.attach_live(2, 0, &e_v2, 64_000).unwrap();
+
+    // LPCM byte/sample mismatch must be rejected cleanly.
+    assert!(hub
+        .broadcast_live_synced(
+            1,
+            &vec![0u8; 4_096],
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 0,
+                sample_count: 512, // mismatch: 4096 bytes = 1024 stereo 16-bit samples!
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap),
+            },
+            false,
+        )
+        .is_err());
+
+    // Frame 0 on standard WFD LPCM: 4096 bytes (1024 samples) splits into 1920B (480 samples) +
+    // 1920B (480 samples) + 256B remainder (64 samples).
+    let pcm_1024 = vec![0x11u8; 4_096];
+    let rep0 = hub
+        .broadcast_live_synced(
+            1,
+            &pcm_1024,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 0,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep0.delivered, 1);
+
+    let wait_wfd = |min_chunks: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while chunks_wfd.lock().unwrap().len() < min_chunks && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(chunks_wfd.lock().unwrap().len() >= min_chunks);
+    };
+    wait_wfd(2);
+
+    // Simulate a gap / dropped frame: jump directly to s = 3072 (skipping [1024, 3072), 42.67ms gap!).
+    // Stale 256B pre-gap remainder MUST be flushed so post-gap chunk starts at EXACT T(3072)!
+    let rep_gap = hub
+        .broadcast_live_synced(
+            1,
+            &pcm_1024,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 3_072,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 64_000),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep_gap.delivered, 1);
+    assert_eq!(rep_gap.gap_samples, 2_048);
+    wait_wfd(4);
+
+    // Check `member_last_pts_us` matches the actually emitted second chunk of frame_gap (s = 3072 + 480 = 3552).
+    let expected_t_3552 = hub.timeline().target_playout_us_for_sample(3_552).unwrap();
+    assert_eq!(hub.member_last_pts_us(1), Some(expected_t_3552 - o_wfd));
+
+    // Now test V2 LPCM mismatched-size rechunking:
+    // AU 0 = 4096B (1024 samples at s = 0), then half_a = 2048B (512 samples at s = 1024),
+    // half_b = 2048B (512 samples at s = 1536) -> combined AU 1 must carry T(1024)!
+    let v2_au0 = make_tagged_v2_lpcm_frame(0, 1_024);
+    hub.broadcast_live_synced(
+        2,
+        &v2_au0,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 0,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap),
+        },
+        false,
+    )
+    .unwrap();
+    rx_v2.wait_for_frame_count(1);
+
+    let v2_half_a = make_tagged_v2_lpcm_frame(1_024, 512);
+    let v2_half_b = make_tagged_v2_lpcm_frame(1_536, 512);
+    hub.broadcast_live_synced(
+        2,
+        &v2_half_a,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 1_024,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 21_333),
+        },
+        false,
+    )
+    .unwrap();
+    hub.broadcast_live_synced(
+        2,
+        &v2_half_b,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 1_536,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 32_000),
+        },
+        false,
+    )
+    .unwrap();
+    rx_v2.wait_for_frame_count(2);
+
+    let t0 = hub.timeline().target_playout_us_for_sample(0).unwrap();
+    let t480 = hub.timeline().target_playout_us_for_sample(480).unwrap();
+    let t1024 = hub.timeline().target_playout_us_for_sample(1_024).unwrap();
+    let t3072 = hub.timeline().target_playout_us_for_sample(3_072).unwrap();
+    let t3552 = hub.timeline().target_playout_us_for_sample(3_552).unwrap();
+
+    hub.stop_all();
+    stop_wfd.store(true, std::sync::atomic::Ordering::Release);
+    h_wfd.join().unwrap();
+    let wfd_got = chunks_wfd.lock().unwrap().clone();
+    let (v2_got, _) = rx_v2.stop_and_collect();
+    e_wfd.stop();
+    e_v2.stop();
+
+    // Verify ALL 4 Standard WFD LPCM wire chunks match exact T(s) within <= 20 us!
+    assert_eq!(wfd_got.len(), 4);
+    for (idx, ((wire_to, wire_pts), expected_t)) in
+        wfd_got.iter().zip([t0, t480, t3072, t3552]).enumerate()
+    {
+        let deadline = wire_to + wire_pts;
+        assert!(
+            deadline.abs_diff(expected_t) <= 20,
+            "WFD LPCM chunk {idx}: wire O+P={deadline} vs T(s)={expected_t}"
+        );
+    }
+
+    // Verify V2 LPCM rechunked AU 0 (s=0) and AU 1 (merged half_a+half_b at s=1024) match T(s)!
+    assert_eq!(v2_got.len(), 2);
+    assert_eq!(v2_got[0].source_sample, 0);
+    assert_eq!(v2_got[1].source_sample, 1_024);
+    assert!((v2_got[0].wire_time_offset_us + v2_got[0].wire_pts_us).abs_diff(t0) <= 20);
+    assert!((v2_got[1].wire_time_offset_us + v2_got[1].wire_pts_us).abs_diff(t1024) <= 20);
+}
+
+#[test]
+fn loopback_sync_timeline_delayed_ack_nack_and_resume_ack_gate_media() {
+    // [F2] + [F5] + [F13] regression:
+    // 1. Non-blocking controlled-ACK virtual receiver keeps reading RTP/PES continuously even while
+    //    holding back RTSP ACKs, so wire-frame suppression during pending ACK is verified directly!
+    // 2. Delayed runtime TIME_OFFSET 200 OK ACK: while ACK is in flight, `confirm_member_reanchor`
+    //    and `sync_member_time_offset` MUST reject, healthy members advance continuously on wire,
+    //    and the gated member receives ZERO wire frames. Once 200 OK arrives, `commit_seq` advances
+    //    and `confirm_member_reanchor` succeeds.
+    // 3. `resume()` `SET_PARAMETER PLAY (wfd_timeoffset)` NACK (455) MUST NOT commit `resume_offset`,
+    //    MUST gate/suppress media dispatch (0 wire frames while healthy member keeps playing),
+    //    and MUST emit a fresh ReanchorPlan that recovers cleanly on `200 OK`.
+    // 4. Runtime TIME_OFFSET NACK (400 Bad Request): `committed_time_offset_us` and `commit_seq`
+    //    stay untouched, `confirm_member_reanchor` is rejected, engine transitions to Error.
+    use miplay_core::{MemberSyncState, MiPlayGroupSession, SourceFrameMeta};
+    use std::collections::VecDeque;
+
+    let spawn_controlled_ack_aac = |initial_to: u64,
+                                    ack_gate: std::sync::mpsc::Receiver<&'static str>|
+     -> (
+        MiPlayStreamEngine,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        thread::JoinHandle<()>,
+    ) {
+        let mut eng = MiPlayStreamEngine::new(
+            Ipv4Addr::LOCALHOST,
+            false,
+            AudioCodecPreference::AacOnly,
+            initial_to,
+        );
+        eng.start(0).unwrap();
+        let port = eng.control_port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_rx = std::sync::Arc::clone(&stop);
+        let wire_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let wire_frames_rx = std::sync::Arc::clone(&wire_frames);
+        let m3 = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+
+        let h = thread::spawn(move || {
+            let (mut sock, mut buf, initial_wire_to) = handshake_capturing_initial_time_offset(port, m3);
+            let mut active_to = initial_wire_to;
+            let mut pending_acks: VecDeque<(u32, Option<u64>)> = VecDeque::new();
+            sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+            let mut tmp = [0u8; 4096];
+            while !stop_rx.load(std::sync::atomic::Ordering::Acquire) {
+                // Non-blocking release of any gated RTSP responses so the TCP read loop NEVER stalls!
+                while let Some(&(cseq, maybe_to)) = pending_acks.front() {
+                    match ack_gate.try_recv() {
+                        Ok(status) => {
+                            pending_acks.pop_front();
+                            if status.starts_with("200") {
+                                if let Some(to) = maybe_to {
+                                    active_to = to;
+                                }
+                            }
+                            let resp = format!("RTSP/1.0 {}\r\nCSeq: {}\r\n\r\n", status, cseq);
+                            let _ = sock.write_all(resp.as_bytes());
+                        }
+                        Err(_) => break,
+                    }
+                }
+                while !buf.is_empty() {
+                    if buf[0] == 0x24 {
+                        if buf.len() < 4 {
+                            break;
+                        }
+                        let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                        if buf.len() < 4 + len {
+                            break;
+                        }
+                        let rtp = &buf[4..4 + len];
+                        if rtp.len() >= 12 {
+                            for pkt in rtp[12..].chunks_exact(188) {
+                                let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                                let pusi = (pkt[1] & 0x40) != 0;
+                                if pid == 0x1100 && pusi {
+                                    let afc = (pkt[3] >> 4) & 0x03;
+                                    let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                                    if off + 14 <= 188 && pkt[off..off + 3] == [0, 0, 1] {
+                                        let pts_90k = decode_wire_pes_pts_90khz(&pkt[off + 9..off + 14]);
+                                        wire_frames_rx.lock().unwrap().push((
+                                            active_to,
+                                            (pts_90k as u128 * 1_000_000 / 90_000) as u64,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        buf.drain(..4 + len);
+                    } else if let Some((msg, consumed)) = RtspMessage::try_decode(&buf) {
+                        buf.drain(..consumed);
+                        if let Some(cseq) = msg.cseq() {
+                            let body_str = String::from_utf8_lossy(&msg.body);
+                            let is_gated_req = msg.start_line.starts_with("TIME_OFFSET ")
+                                || (msg.start_line.starts_with("SET_PARAMETER ")
+                                    && body_str.contains("wfd_trigger_method: PLAY"));
+                            let req_to = if msg.start_line.starts_with("TIME_OFFSET ") {
+                                msg.get_header("TimeOffset")
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                            } else {
+                                body_str.lines().find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("wfd_timeoffset") {
+                                        v.trim().parse::<u64>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if is_gated_req {
+                                pending_acks.push_back((cseq, req_to));
+                            } else {
+                                let resp = format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", cseq);
+                                let _ = sock.write_all(resp.as_bytes());
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        wait_until_streaming(&eng);
+        (eng, stop, wire_frames, h)
+    };
+
+    // Part 1: Delayed 200 OK ACK must block premature confirm AND suppress wire media while healthy
+    // primary continues advancing uninterrupted.
+    let (ack_tx1, ack_rx1) = std::sync::mpsc::channel();
+    let (mut e_primary, rx_p) = spawn_wire_timeline_engine(false, 250_000);
+    let (mut e_late, stop_l, frames_l, h_l) = spawn_controlled_ack_aac(0, ack_rx1);
+    let o_p = e_primary.clock_anchor().0;
+    let base_cap = o_p + 64_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e_primary, 64_000).unwrap();
+    hub.attach_live(2, 0, &e_late, 64_000).unwrap();
+
+    let au0 = make_tagged_adts_frame(0);
+    let rep0 = hub
+        .broadcast_live_synced(
+            1,
+            &au0,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 0,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap),
+            },
+            false,
+        )
+        .unwrap();
+    rx_p.wait_for_frame_count(1);
+    let plan = rep0.reanchor_plans[0];
+    assert_eq!(plan.base_commit_seq, e_late.time_offset_commit_seq());
+
+    // Write TIME_OFFSET to TCP while virtual receiver holds back the 200 OK ACK!
+    e_late.update_time_offset_us(plan.required_time_offset_us).unwrap();
+    assert!(e_late.is_time_offset_pending());
+    assert_eq!(e_late.clock_anchor().0, 0, "must NOT optimistically commit before 200 OK ACK");
+    assert_eq!(e_late.time_offset_commit_seq(), plan.base_commit_seq);
+    assert!(
+        hub.confirm_member_reanchor(2, plan.generation, plan.required_time_offset_us)
+            .is_err(),
+        "confirm MUST reject before receiver 200 OK ACK"
+    );
+    assert!(
+        hub.sync_member_time_offset(2, plan.required_time_offset_us).is_err(),
+        "sync_member_time_offset MUST reject while ACK is pending"
+    );
+
+    // Broadcast 2 real frames during the delayed ACK window: primary advances on wire, late receives 0!
+    for i in 1..=2u64 {
+        let au = make_tagged_adts_frame(i * 1_024);
+        let rep = hub
+            .broadcast_live_synced(
+                1,
+                &au,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: i * 1_024,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(base_cap + i * 21_333),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(rep.delivered, 1);
+        assert_eq!(rep.suppressed_gated, 1);
+        rx_p.wait_for_frame_count((i + 1) as usize);
+    }
+    assert_eq!(
+        frames_l.lock().unwrap().len(),
+        0,
+        "gated member must receive ZERO wire frames while TIME_OFFSET ACK is delayed"
+    );
+
+    // Release 200 OK ACK -> commit_seq advances -> confirm succeeds!
+    ack_tx1.send("200 OK").unwrap();
+    let confirmed_o = e_late
+        .wait_for_time_offset_ack(plan.base_commit_seq, Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(confirmed_o, plan.required_time_offset_us);
+    assert!(e_late.time_offset_commit_seq() > plan.base_commit_seq);
+    hub.confirm_member_reanchor(2, plan.generation, plan.required_time_offset_us)
+        .unwrap();
+    assert_eq!(hub.member_sync_state(2), Some(MemberSyncState::Aligned));
+
+    // Broadcast frame 3: both primary and late receive it on wire!
+    let au3 = make_tagged_adts_frame(3 * 1_024);
+    let rep3 = hub
+        .broadcast_live_synced(
+            1,
+            &au3,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 3 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 3 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep3.delivered, 2);
+    rx_p.wait_for_frame_count(4);
+    let dl_l1 = Instant::now() + Duration::from_secs(2);
+    while frames_l.lock().unwrap().is_empty() && Instant::now() < dl_l1 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(frames_l.lock().unwrap().len(), 1);
+
+    // Part 2 ([F5]): `resume()` PLAY trigger NACK (455) must NOT commit `resume_offset` AND must
+    // gate/suppress media dispatch on wire while healthy primary keeps playing!
+    let seq_before_nack = e_late.time_offset_commit_seq();
+    let offset_before_nack = e_late.clock_anchor().0;
+    e_late.pause().unwrap();
+    e_late.set_playback_delay_us(250_000).unwrap();
+    ack_tx1.send("200 OK").unwrap();
+    let _ = e_late
+        .wait_for_time_offset_ack(seq_before_nack, Duration::from_secs(2))
+        .unwrap();
+    let seq_after_delay = e_late.time_offset_commit_seq();
+    let offset_after_delay = e_late.clock_anchor().0;
+    assert_ne!(offset_before_nack, 0);
+
+    // Resume -> receiver replies 455 (NACK) to SET_PARAMETER PLAY!
+    // Resume -> receiver replies 455 (NACK) to SET_PARAMETER PLAY (with wfd_timeoffset)!
+    e_late.resume().unwrap();
+    assert!(e_late.is_time_offset_pending());
+    assert!(e_late.is_play_pending());
+    ack_tx1.send("455 Method Not Valid").unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    while (e_late.is_time_offset_pending() || e_late.is_play_pending()) && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        e_late.is_play_rejected(),
+        "455 PLAY NACK must set play_rejected=true"
+    );
+    assert_eq!(
+        e_late.time_offset_commit_seq(),
+        seq_after_delay,
+        "NACKed PLAY trigger must NOT increment commit_seq"
+    );
+    assert_eq!(
+        e_late.clock_anchor().0,
+        offset_after_delay,
+        "NACKed PLAY trigger must NOT overwrite committed_time_offset_us"
+    );
+
+    // Broadcast frames 4 & 5 after 455 PLAY NACK: primary advances, `e_late` MUST be gated
+    // (0 wire frames) and `plan_member_alignment` refuses until PLAY is actually accepted!
+    let au4 = make_tagged_adts_frame(4 * 1_024);
+    let rep4 = hub
+        .broadcast_live_synced(
+            1,
+            &au4,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 4 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 4 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep4.delivered, 1);
+    assert_eq!(rep4.suppressed_gated, 1);
+    assert!(rep4.reanchor_plans.is_empty());
+    assert!(hub.plan_member_alignment(2).is_err());
+    rx_p.wait_for_frame_count(5);
+
+    // [F5] Critical gate check: a standalone `TIME_OFFSET 200 OK` WITHOUT a real `PLAY 200 OK`
+    // MUST NOT clear `play_rejected` or resume media dispatch!
+    let seq_before_standalone = e_late.time_offset_commit_seq();
+    e_late.update_time_offset_us(offset_after_delay + 5_000).unwrap();
+    ack_tx1.send("200 OK").unwrap();
+    let _ = e_late
+        .wait_for_time_offset_ack(seq_before_standalone, Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        e_late.is_play_rejected(),
+        "standalone TIME_OFFSET 200 OK must NEVER clear play_rejected"
+    );
+
+    let au5 = make_tagged_adts_frame(5 * 1_024);
+    let rep5 = hub
+        .broadcast_live_synced(
+            1,
+            &au5,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 5 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 5 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep5.delivered, 1);
+    assert_eq!(rep5.suppressed_gated, 1);
+    rx_p.wait_for_frame_count(6);
+    assert_eq!(
+        frames_l.lock().unwrap().len(),
+        1,
+        "455 PLAY-NACKed member must receive ZERO wire frames until a real PLAY 200 OK"
+    );
+
+    // Now recover PLAY via a real `resume()` -> `PLAY 200 OK`, then align/reanchor if needed!
+    let play_seq_rec = e_late.play_ack_seq();
+    e_late.resume().unwrap();
+    ack_tx1.send("200 OK").unwrap();
+    e_late
+        .wait_for_play_ack(play_seq_rec, Duration::from_secs(2))
+        .unwrap();
+    assert!(!e_late.is_play_rejected());
+    if let Some(recover_plan) = hub.plan_member_alignment(2).unwrap() {
+        e_late
+            .update_time_offset_us(recover_plan.required_time_offset_us)
+            .unwrap();
+        ack_tx1.send("200 OK").unwrap();
+        let rec_o = e_late
+            .wait_for_time_offset_ack(recover_plan.base_commit_seq, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(rec_o, recover_plan.required_time_offset_us);
+        hub.confirm_member_reanchor(2, recover_plan.generation, rec_o)
+            .unwrap();
+    }
+    assert_eq!(hub.member_sync_state(2), Some(MemberSyncState::Aligned));
+
+    let au6 = make_tagged_adts_frame(6 * 1_024);
+    let rep6 = hub
+        .broadcast_live_synced(
+            1,
+            &au6,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 6 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 6 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep6.delivered, 2);
+    rx_p.wait_for_frame_count(7);
+    let dl_l2 = Instant::now() + Duration::from_secs(2);
+    while frames_l.lock().unwrap().len() < 2 && Instant::now() < dl_l2 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let got_l = frames_l.lock().unwrap().clone();
+    assert_eq!(got_l.len(), 2);
+    let p_frames_snap = rx_p.snapshot_frames();
+    let p_last = p_frames_snap.last().unwrap();
+    let l_last = got_l.last().unwrap();
+    assert!(
+        (p_last.wire_time_offset_us + p_last.wire_pts_us)
+            .abs_diff(l_last.0 + l_last.1)
+            <= 20,
+        "recovered member after 455 PLAY NACK + PLAY 200 OK must re-align on wire"
+    );
+
+    // Part 2b ([F5]): Offset-less `PLAY(None)` receiving `455 Method Not Valid` MUST ALSO gate
+    // media dispatch (0 wire frames) and ONLY recover after a real `PLAY(None) 200 OK`!
+    let (ack_tx_p0, ack_rx_p0) = std::sync::mpsc::channel();
+    // Initial absolute TIME_OFFSET (>= 60_000_000) -> `playback_delay_us` >= 60s -> resume() sends PLAY(None)!
+    let abs_o = o_p.saturating_sub(20_000);
+    let (mut e_p0, stop_p0, frames_p0, h_p0) = spawn_controlled_ack_aac(abs_o, ack_rx_p0);
+    assert_eq!(hub.attach_live_synced(4, 0, &e_p0, 64_000).unwrap(), None);
+    let au7 = make_tagged_adts_frame(7 * 1_024);
+    let rep7 = hub
+        .broadcast_live_synced(
+            1,
+            &au7,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 7 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 7 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep7.delivered, 3);
+    let dl_p0_1 = Instant::now() + Duration::from_secs(2);
+    while frames_p0.lock().unwrap().is_empty() && Instant::now() < dl_p0_1 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(frames_p0.lock().unwrap().len(), 1);
+
+    // Pause + resume with PLAY(None) -> receiver replies 455!
+    e_p0.pause().unwrap();
+    e_p0.resume().unwrap();
+    assert!(e_p0.is_play_pending());
+    assert!(!e_p0.is_time_offset_pending(), "PLAY(None) must not mark TIME_OFFSET pending");
+    ack_tx_p0.send("455 Method Not Valid").unwrap();
+    let dl_p0_nack = Instant::now() + Duration::from_secs(2);
+    while e_p0.is_play_pending() && Instant::now() < dl_p0_nack {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(e_p0.is_play_rejected(), "PLAY(None) 455 must set play_rejected=true");
+
+    let au8 = make_tagged_adts_frame(8 * 1_024);
+    let rep8 = hub
+        .broadcast_live_synced(
+            1,
+            &au8,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 8 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 8 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep8.delivered, 2, "primary + e_late continue; PLAY(None)-455 member 4 is gated");
+    assert_eq!(rep8.suppressed_gated, 1);
+    rx_p.wait_for_frame_count(9);
+    assert_eq!(
+        frames_p0.lock().unwrap().len(),
+        1,
+        "PLAY(None) 455 member must receive 0 additional wire frames"
+    );
+
+    // Recover PLAY(None) via real `resume()` + `200 OK` -> member 4 resumes and aligns!
+    let p0_seq = e_p0.play_ack_seq();
+    e_p0.resume().unwrap();
+    ack_tx_p0.send("200 OK").unwrap();
+    e_p0.wait_for_play_ack(p0_seq, Duration::from_secs(2)).unwrap();
+    assert!(!e_p0.is_play_rejected());
+    let au9 = make_tagged_adts_frame(9 * 1_024);
+    let rep9 = hub
+        .broadcast_live_synced(
+            1,
+            &au9,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 9 * 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 9 * 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep9.delivered, 3);
+    let dl_p0_2 = Instant::now() + Duration::from_secs(2);
+    while frames_p0.lock().unwrap().len() < 2 && Instant::now() < dl_p0_2 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(frames_p0.lock().unwrap().len(), 2);
+    let _ = hub.detach_live(4);
+    stop_p0.store(true, std::sync::atomic::Ordering::Release);
+    let _ = h_p0.join();
+    e_p0.stop();
+
+    // Part 3: Runtime TIME_OFFSET NACK (400 Bad Request) must reject confirm and transition engine to Error.
+    let (ack_tx2, ack_rx2) = std::sync::mpsc::channel();
+    let (mut e_nack, stop_n, _frames_n, h_n) = spawn_controlled_ack_aac(0, ack_rx2);
+    let plan_n = hub.attach_live_synced(3, 0, &e_nack, 64_000).unwrap().unwrap();
+    let seq_n0 = e_nack.time_offset_commit_seq();
+    e_nack.update_time_offset_us(plan_n.required_time_offset_us).unwrap();
+    ack_tx2.send("400 Bad Request").unwrap();
+    assert!(e_nack
+        .wait_for_time_offset_ack(seq_n0, Duration::from_secs(2))
+        .is_err());
+    assert_eq!(e_nack.time_offset_commit_seq(), seq_n0);
+    assert_eq!(e_nack.clock_anchor().0, 0);
+    assert_eq!(e_nack.stats().state, EngineState::Error as u32);
+    assert!(hub
+        .confirm_member_reanchor(3, plan_n.generation, plan_n.required_time_offset_us)
+        .is_err());
+
+    hub.stop_all();
+    stop_l.store(true, std::sync::atomic::Ordering::Release);
+    stop_n.store(true, std::sync::atomic::Ordering::Release);
+    let _ = h_l.join();
+    let _ = h_n.join();
+    let _ = rx_p.stop_and_collect();
+    e_primary.stop();
+    e_late.stop();
+    e_nack.stop();
+}
+
+#[derive(Debug, Clone)]
+struct ReassembledLpcmAu {
+    wire_time_offset_us: u64,
+    pes_pts_us: u64,
+    v2_inner_pts_us: Option<u64>,
+    v2_flag: Option<u8>,
+    v2_samples_per_frame: Option<u32>,
+    pcm_bytes: Vec<u8>,
+    pmt_stream_type: Option<u8>,
+}
+
+fn make_sample_indexed_pcm(first_sample: u64, sample_count: usize, epoch_tag: u16) -> Vec<u8> {
+    // Encode exact sample index & epoch tag in EVERY stereo sample (4 bytes: [s_lo16, epoch^s_hi16])
+    // so PES reassembly can verify both the FIRST and LAST sample of every emitted wire chunk!
+    let mut pcm = Vec::with_capacity(sample_count * 4);
+    for i in 0..sample_count {
+        let s = first_sample + i as u64;
+        let lo = (s & 0xFFFF) as u16;
+        let hi = (((s >> 16) as u16) ^ epoch_tag) as u16;
+        pcm.extend_from_slice(&lo.to_le_bytes());
+        pcm.extend_from_slice(&hi.to_le_bytes());
+    }
+    pcm
+}
+
+fn decode_sample_marker(pcm: &[u8], sample_offset: usize, epoch_tag: u16) -> u64 {
+    let off = sample_offset * 4;
+    let lo = u16::from_le_bytes([pcm[off], pcm[off + 1]]) as u64;
+    let hi = (u16::from_le_bytes([pcm[off + 2], pcm[off + 3]]) ^ epoch_tag) as u64;
+    lo | (hi << 16)
+}
+
+fn spawn_reassembling_lpcm_receiver(
+    v2_lpcm: bool,
+    initial_time_offset_us: u64,
+) -> (
+    MiPlayStreamEngine,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::Mutex<Vec<ReassembledLpcmAu>>>,
+    thread::JoinHandle<()>,
+) {
+    let mut eng = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        v2_lpcm,
+        if v2_lpcm {
+            AudioCodecPreference::AutoPreferLowLatency
+        } else {
+            AudioCodecPreference::LpcmPreferred
+        },
+        initial_time_offset_us,
+    );
+    if v2_lpcm {
+        eng.set_media_encryption_enabled(false);
+    }
+    eng.start(0).unwrap();
+    let port = eng.control_port();
+    let m3 = if v2_lpcm {
+        "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n"
+    } else {
+        "wfd_audio_codecs: LPCM 00000002 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n"
+    };
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_rx = std::sync::Arc::clone(&stop);
+    let aus = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ReassembledLpcmAu>::new()));
+    let aus_rx = std::sync::Arc::clone(&aus);
+
+    let h = thread::spawn(move || {
+        let (mut sock, mut buf, initial_to) = handshake_capturing_initial_time_offset(port, m3);
+        let mut active_to = initial_to;
+        let mut pmt_pid: Option<u16> = None;
+        let mut audio_pid: u16 = 0x1100;
+        let mut pmt_stream_type: Option<u8> = None;
+        let mut current_pes: Vec<u8> = Vec::new();
+        let mut current_to: u64 = active_to;
+
+        let flush_pes = |pes: &mut Vec<u8>,
+                         wire_to: u64,
+                         stream_type: Option<u8>,
+                         out: &std::sync::Mutex<Vec<ReassembledLpcmAu>>| {
+            if pes.len() < 14 || &pes[0..4] != &[0x00, 0x00, 0x01, PRIVATE_STREAM_1_ID] {
+                pes.clear();
+                return;
+            }
+            let pes_len = u16::from_be_bytes([pes[4], pes[5]]) as usize;
+            let total = if pes_len > 0 && 6 + pes_len <= pes.len() {
+                6 + pes_len
+            } else {
+                pes.len()
+            };
+            let pts_90k = decode_wire_pes_pts_90khz(&pes[9..14]);
+            let pes_pts_us = (pts_90k as u128 * 1_000_000 / 90_000) as u64;
+            let hdr_len = pes[8] as usize;
+            let payload_start = 9 + hdr_len;
+            if payload_start > total {
+                pes.clear();
+                return;
+            }
+            let payload = &pes[payload_start..total];
+            if v2_lpcm {
+                assert!(payload.len() >= 18 && payload[0] == 0xFF, "invalid V2 LPCM payload");
+                let flag = payload[1];
+                let (samples_per_frame, pcm_len, inner_pts, pcm_off) = if flag == 0x03 {
+                    let spf = u32::from_be_bytes(payload[12..16].try_into().unwrap());
+                    let plen = u32::from_be_bytes(payload[20..24].try_into().unwrap()) as usize;
+                    let ipts = u64::from_be_bytes(payload[24..32].try_into().unwrap());
+                    (Some(spf), plen, ipts, 32usize)
+                } else {
+                    assert_eq!(flag, 0x02);
+                    let plen = u32::from_be_bytes(payload[6..10].try_into().unwrap()) as usize;
+                    let ipts = u64::from_be_bytes(payload[10..18].try_into().unwrap());
+                    (None, plen, ipts, 18usize)
+                };
+                assert_eq!(payload.len() - pcm_off, pcm_len, "V2 LPCM pcm_len mismatch");
+                out.lock().unwrap().push(ReassembledLpcmAu {
+                    wire_time_offset_us: wire_to,
+                    pes_pts_us,
+                    v2_inner_pts_us: Some(inner_pts),
+                    v2_flag: Some(flag),
+                    v2_samples_per_frame: samples_per_frame,
+                    pcm_bytes: payload[pcm_off..].to_vec(),
+                    pmt_stream_type: stream_type,
+                });
+            } else {
+                // Standard WFD LPCM: 4-byte sub-header (0xA0, frame_count, 0x00, 0x00) + big-endian PCM16!
+                assert!(payload.len() >= 4 && payload[0] == 0xA0, "invalid WFD LPCM sub-header");
+                let mut pcm_le = Vec::with_capacity(payload.len() - 4);
+                for pair in payload[4..].chunks_exact(2) {
+                    pcm_le.push(pair[1]);
+                    pcm_le.push(pair[0]);
+                }
+                out.lock().unwrap().push(ReassembledLpcmAu {
+                    wire_time_offset_us: wire_to,
+                    pes_pts_us,
+                    v2_inner_pts_us: None,
+                    v2_flag: None,
+                    v2_samples_per_frame: None,
+                    pcm_bytes: pcm_le,
+                    pmt_stream_type: stream_type,
+                });
+            }
+            pes.clear();
+        };
+
+        sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut tmp = [0u8; 8192];
+        while !stop_rx.load(std::sync::atomic::Ordering::Acquire) {
+            while !buf.is_empty() {
+                if buf[0] == 0x24 {
+                    if buf.len() < 4 {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                    if buf.len() < 4 + len {
+                        break;
+                    }
+                    let rtp = &buf[4..4 + len];
+                    if rtp.len() >= 12 {
+                        let marker = (rtp[1] & 0x80) != 0;
+                        for pkt in rtp[12..].chunks_exact(188) {
+                            let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                            let pusi = (pkt[1] & 0x40) != 0;
+                            if pid == 0x0000 && pusi {
+                                let sec = 5 + pkt[4] as usize;
+                                if sec + 12 <= 188 && pkt[sec] == 0x00 {
+                                    pmt_pid = Some(
+                                        (((pkt[sec + 10] & 0x1F) as u16) << 8)
+                                            | (pkt[sec + 11] as u16),
+                                    );
+                                }
+                            } else if pmt_pid == Some(pid) && pusi {
+                                let sec = 5 + pkt[4] as usize;
+                                if sec + 17 <= 188 && pkt[sec] == 0x02 {
+                                    let prog_info_len = (((pkt[sec + 10] & 0x0F) as usize) << 8)
+                                        | (pkt[sec + 11] as usize);
+                                    let es_off = sec + 12 + prog_info_len;
+                                    if es_off + 5 <= 188 {
+                                        pmt_stream_type = Some(pkt[es_off]);
+                                        audio_pid = (((pkt[es_off + 1] & 0x1F) as u16) << 8)
+                                            | (pkt[es_off + 2] as u16);
+                                    }
+                                }
+                            } else if pid == audio_pid {
+                                if pusi && !current_pes.is_empty() {
+                                    flush_pes(&mut current_pes, current_to, pmt_stream_type, &aus_rx);
+                                }
+                                if pusi {
+                                    current_to = active_to;
+                                }
+                                let afc = (pkt[3] >> 4) & 0x03;
+                                let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                                if off < 188 {
+                                    current_pes.extend_from_slice(&pkt[off..]);
+                                }
+                            }
+                        }
+                        if marker && !current_pes.is_empty() {
+                            flush_pes(&mut current_pes, current_to, pmt_stream_type, &aus_rx);
+                        }
+                    }
+                    buf.drain(..4 + len);
+                } else if let Some((msg, consumed)) = RtspMessage::try_decode(&buf) {
+                    buf.drain(..consumed);
+                    if msg.start_line.starts_with("TIME_OFFSET ") {
+                        if let Some(v) = msg
+                            .get_header("TimeOffset")
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                        {
+                            active_to = v;
+                        }
+                    }
+                    if let Some(cseq) = msg.cseq() {
+                        let _ = sock.write_all(
+                            format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", cseq).as_bytes(),
+                        );
+                    }
+                } else {
+                    break;
+                }
+            }
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if !current_pes.is_empty() {
+            flush_pes(&mut current_pes, current_to, pmt_stream_type, &aus_rx);
+        }
+    });
+
+    wait_until_streaming(&eng);
+    (eng, stop, aus, h)
+}
+
+#[test]
+fn loopback_f1_f14_f17_lpcm_pes_reassembly_flushes_prewarm_short_gaps_epoch_and_reattach() {
+    // [F1] + [F14] + [F17] end-to-end PES-reassembled verification for BOTH V2 LPCM and standard WFD LPCM:
+    // 1. Pre-warm full + trailing half-frame pushed BEFORE attach MUST be flushed on first sync frame.
+    // 2. 1-sample gap and 80-sample (~1667 us) short gap MUST flush stale tail (zero-tolerance, no
+    //    2000 us heuristic splicing!).
+    // 3. Cross-epoch pending tail flush (`begin_sync_epoch(2)`) MUST NOT splice epoch-1 samples into epoch 2.
+    // 4. Detach + reattach on the SAME engine with same PTS MUST flush old pending tail via `attach_token`.
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta};
+
+    let (mut e_v2, stop_v2, aus_v2, h_v2) = spawn_reassembling_lpcm_receiver(true, 250_000);
+    let (mut e_wfd, stop_wfd, aus_wfd, h_wfd) = spawn_reassembling_lpcm_receiver(false, 250_000);
+
+    // Push real pre-warm onto e_v2 BEFORE attach: full AU 0 (1024 samples) + dangling half-frame (512 samples)!
+    let prewarm_full = make_sample_indexed_pcm(0, 1_024, 0xAAAA);
+    let prewarm_half = make_sample_indexed_pcm(1_024, 512, 0xAAAA);
+    e_v2.push_pcm16(&prewarm_full, 48_000, 0).unwrap();
+    e_v2.push_pcm16(&prewarm_half, 48_000, 21_333).unwrap();
+
+    let wait_aus = |vec: &std::sync::Mutex<Vec<ReassembledLpcmAu>>, min_n: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while vec.lock().unwrap().len() < min_n && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            vec.lock().unwrap().len() >= min_n,
+            "expected >= {min_n} reassembled AUs, got {}",
+            vec.lock().unwrap().len()
+        );
+    };
+    wait_aus(&aus_v2, 1); // prewarm_full emitted; prewarm_half is sitting in lpcm_pending!
+
+    let o_v2 = e_v2.clock_anchor().0;
+    let o_wfd = e_wfd.clock_anchor().0;
+    let base_cap = o_v2.max(o_wfd) + 100_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e_v2, 64_000).unwrap();
+    hub.attach_live(2, 0, &e_wfd, 64_000).unwrap();
+
+    // Frame 0 on V2 LPCM (epoch 1, s=0..1024): MUST flush prewarm_half (0xAAAA) cleanly!
+    let v2_e1_s0 = make_sample_indexed_pcm(0, 1_024, 0x1111);
+    hub.broadcast_live_synced(
+        1,
+        &v2_e1_s0,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 0,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_v2, 2);
+
+    // Leave a 512-sample pending tail [1024, 1536), then submit an 80-sample (~1667 us) SHORT GAP
+    // at [1616, 2128) + [2128, 2640) -> stale [1024, 1536) MUST be flushed and the emitted AU
+    // MUST contain exact samples [1616, 2640) with T(1616)!
+    let v2_tail_gap = make_sample_indexed_pcm(1_024, 512, 0x1111);
+    let v2_after_short_gap_a = make_sample_indexed_pcm(1_616, 512, 0x1111);
+    let v2_after_short_gap_b = make_sample_indexed_pcm(2_128, 512, 0x1111);
+    for (s, pcm) in [
+        (1_024u64, &v2_tail_gap),
+        (1_616, &v2_after_short_gap_a),
+        (2_128, &v2_after_short_gap_b),
+    ] {
+        hub.broadcast_live_synced(
+            1,
+            pcm,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: s,
+                sample_count: 512,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + s * 1_000_000 / 48_000),
+            },
+            false,
+        )
+        .unwrap();
+    }
+    wait_aus(&aus_v2, 3);
+
+    // Leave a 512-sample pending tail [2640, 3152), then submit a 1-SAMPLE GAP [3153, 4177)!
+    let v2_tail_1samp = make_sample_indexed_pcm(2_640, 512, 0x1111);
+    let v2_after_1samp = make_sample_indexed_pcm(3_153, 1_024, 0x1111);
+    hub.broadcast_live_synced(
+        1,
+        &v2_tail_1samp,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 2_640,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 60_000),
+        },
+        false,
+    )
+    .unwrap();
+    hub.broadcast_live_synced(
+        1,
+        &v2_after_1samp,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 3_153,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 70_000),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_v2, 4);
+    let t_e1_0 = hub.timeline().target_playout_us_for_sample(0).unwrap();
+    let t_e1_1616 = hub.timeline().target_playout_us_for_sample(1_616).unwrap();
+    let t_e1_3153 = hub.timeline().target_playout_us_for_sample(3_153).unwrap();
+
+    // [F14] Deterministic wire-barrier epoch flush: submit 1536 samples [4177, 5713) in ONE frame
+    // and WAIT for AU 4 ([4177, 5201)) to arrive on wire, proving 512-sample tail [5201, 5713) IS
+    // sitting inside `lpcm_pending` BEFORE calling `begin_sync_epoch(2)`!
+    let v2_e1_1536 = make_sample_indexed_pcm(4_177, 1_536, 0x1111);
+    hub.broadcast_live_synced(
+        1,
+        &v2_e1_1536,
+        SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: 4_177,
+            sample_count: 1_536,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 90_000),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_v2, 5);
+    let t_e1_4177 = hub.timeline().target_playout_us_for_sample(4_177).unwrap();
+
+    hub.begin_sync_epoch(2).unwrap();
+    // Submit two 512-sample halves in epoch 2: if epoch-1's 512-sample tail were NOT flushed,
+    // the first half would splice immediately with epoch-1 tail!
+    let v2_e2_s0_a = make_sample_indexed_pcm(0, 512, 0x2222);
+    let v2_e2_s0_b = make_sample_indexed_pcm(512, 512, 0x2222);
+    hub.broadcast_live_synced(
+        1,
+        &v2_e2_s0_a,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 0,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 200_000),
+        },
+        false,
+    )
+    .unwrap();
+    hub.broadcast_live_synced(
+        1,
+        &v2_e2_s0_b,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 512,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 210_666),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_v2, 6);
+    let t_e2_0 = hub.timeline().target_playout_us_for_sample(0).unwrap();
+
+    // [F14] Deterministic wire-barrier detach+reattach flush: submit 1536 samples [1024, 2560) and
+    // WAIT for AU 6 ([1024, 2048)) to hit wire, proving 512-sample tail [2048, 2560) IS inside
+    // `lpcm_pending` BEFORE detaching & reattaching the same engine!
+    let v2_e2_1536 = make_sample_indexed_pcm(1_024, 1_536, 0x2222);
+    hub.broadcast_live_synced(
+        1,
+        &v2_e2_1536,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 1_024,
+            sample_count: 1_536,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 221_333),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_v2, 7);
+    let t_e2_1024 = hub.timeline().target_playout_us_for_sample(1_024).unwrap();
+
+    let prev_next_pts = hub.member_next_pts_us(1).unwrap();
+    let w_v2 = hub.take_live_writer(1).unwrap();
+    w_v2.join().unwrap();
+    assert_eq!(hub.attach_live_synced(1, 0, &e_v2, prev_next_pts).unwrap(), None);
+    let v2_reattached_a = make_sample_indexed_pcm(2_560, 512, 0x3333);
+    let v2_reattached_b = make_sample_indexed_pcm(3_072, 512, 0x3333);
+    hub.broadcast_live_synced(
+        1,
+        &v2_reattached_a,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 2_560,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 253_333),
+        },
+        false,
+    )
+    .unwrap();
+    hub.broadcast_live_synced(
+        1,
+        &v2_reattached_b,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 3_072,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 264_000),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_v2, 8);
+    let t_e2_2560 = hub.timeline().target_playout_us_for_sample(2_560).unwrap();
+
+    // Standard WFD LPCM: 1024 samples [0, 1024) emits 480+480 samples (leaving 64-sample tail),
+    // then 80-sample (~1667 us) SHORT GAP [1104, 2128) MUST flush the 64-sample tail so post-gap
+    // chunk 0 starts at exact sample 1104 (0x4444) and exact T(1104)!
+    let wfd_s0 = make_sample_indexed_pcm(0, 1_024, 0x4444);
+    let wfd_short_gap = make_sample_indexed_pcm(1_104, 1_024, 0x5555);
+    hub.broadcast_live_synced(
+        2,
+        &wfd_s0,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 0,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 200_000),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_wfd, 2);
+    hub.broadcast_live_synced(
+        2,
+        &wfd_short_gap,
+        SourceFrameMeta {
+            source_epoch: 2,
+            first_sample: 1_104,
+            sample_count: 1_024,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + 223_000),
+        },
+        false,
+    )
+    .unwrap();
+    wait_aus(&aus_wfd, 4);
+    let t_e2_1104 = hub.timeline().target_playout_us_for_sample(1_104).unwrap();
+    let t_e2_1584 = hub.timeline().target_playout_us_for_sample(1_584).unwrap();
+
+    hub.stop_all();
+    stop_v2.store(true, std::sync::atomic::Ordering::Release);
+    stop_wfd.store(true, std::sync::atomic::Ordering::Release);
+    h_v2.join().unwrap();
+    h_wfd.join().unwrap();
+    e_v2.stop();
+    e_wfd.stop();
+
+    let v2_list = aus_v2.lock().unwrap().clone();
+    assert_eq!(v2_list.len(), 8);
+    assert_eq!(v2_list[0].pmt_stream_type, Some(LPCM_STREAM_TYPE));
+    assert_eq!(v2_list[0].v2_flag, Some(0x03));
+    assert_eq!(v2_list[0].v2_samples_per_frame, Some(1_024));
+
+    // Verify every synchronized V2 AU (indices 1..=7): PES PTS, V2 inner pts_us, start sample, AND tail sample!
+    let expected_v2 = [
+        (1usize, 0u64, 1_023u64, 0x1111u16, t_e1_0),
+        (2, 1_616, 2_639, 0x1111, t_e1_1616),
+        (3, 3_153, 4_176, 0x1111, t_e1_3153),
+        (4, 4_177, 5_200, 0x1111, t_e1_4177),
+        (5, 0, 1_023, 0x2222, t_e2_0),
+        (6, 1_024, 2_047, 0x2222, t_e2_1024),
+        (7, 2_560, 3_583, 0x3333, t_e2_2560),
+    ];
+    for (idx, exp_first, exp_last, tag, exp_t) in expected_v2 {
+        let au = &v2_list[idx];
+        assert_eq!(au.pcm_bytes.len(), 4_096, "V2 AU {idx} length");
+        assert_eq!(
+            decode_sample_marker(&au.pcm_bytes, 0, tag),
+            exp_first,
+            "V2 AU {idx} first sample contaminated (stale tail not flushed!)"
+        );
+        assert_eq!(
+            decode_sample_marker(&au.pcm_bytes, 1_023, tag),
+            exp_last,
+            "V2 AU {idx} last sample mismatch"
+        );
+        let pes_deadline = au.wire_time_offset_us + au.pes_pts_us;
+        let inner_deadline = au.wire_time_offset_us + au.v2_inner_pts_us.unwrap();
+        assert!(pes_deadline.abs_diff(exp_t) <= 20, "V2 AU {idx} PES deadline {pes_deadline} vs {exp_t}");
+        assert!(inner_deadline.abs_diff(exp_t) <= 20, "V2 AU {idx} V2 inner pts {inner_deadline} vs {exp_t}");
+    }
+
+    // Verify Standard WFD LPCM post-short-gap chunks (indices 2 & 3) carry exact 0x5555 samples [1104..2064)!
+    let wfd_list = aus_wfd.lock().unwrap().clone();
+    assert_eq!(wfd_list.len(), 4);
+    assert_eq!(wfd_list[0].pmt_stream_type, Some(LPCM_STREAM_TYPE));
+    for (idx, exp_first, exp_last, exp_t) in [
+        (2usize, 1_104u64, 1_583u64, t_e2_1104),
+        (3, 1_584, 2_063, t_e2_1584),
+    ] {
+        let au = &wfd_list[idx];
+        assert_eq!(au.pcm_bytes.len(), 1_920);
+        assert_eq!(
+            decode_sample_marker(&au.pcm_bytes, 0, 0x5555),
+            exp_first,
+            "WFD LPCM AU {idx} first sample contaminated by stale pre-gap tail"
+        );
+        assert_eq!(
+            decode_sample_marker(&au.pcm_bytes, 479, 0x5555),
+            exp_last,
+            "WFD LPCM AU {idx} last sample mismatch"
+        );
+        let d = au.wire_time_offset_us + au.pes_pts_us;
+        assert!(d.abs_diff(exp_t) <= 20, "WFD LPCM AU {idx} deadline {d} vs {exp_t}");
+    }
+}
+
+#[test]
+fn loopback_f2_direct_zero_ms_lpcm_repeated_zero_pts_matches_c5e3bd6_semantics() {
+    // [F2] part 1 differential regression:
+    // 1. Direct `push_pcm16` on V2 LPCM with repeated `pts_us == 0` (4096B + 2048B + 2048B)
+    //    MUST merge both halves into AU 1 and advance PTS by `wfd_lpcm_samples_sent` (0 -> 21_333).
+    // 2. Direct `push_pcm16` on standard WFD LPCM with repeated `pts_us == 0` MUST preserve
+    //    cumulative byte stream and monotonic chunk PTS (0, 10_000, 20_000, 30_000 us).
+    let (mut e_v2, stop_v2, aus_v2, h_v2) = spawn_reassembling_lpcm_receiver(true, 0);
+    let au0 = vec![0x11u8; 4_096];
+    let half_a = vec![0x22u8; 2_048];
+    let half_b = vec![0x33u8; 2_048];
+    e_v2.push_pcm16(&au0, 48_000, 0).unwrap();
+    e_v2.push_pcm16(&half_a, 48_000, 0).unwrap();
+    e_v2.push_pcm16(&half_b, 48_000, 0).unwrap();
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    while aus_v2.lock().unwrap().len() < 2 && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    stop_v2.store(true, std::sync::atomic::Ordering::Release);
+    h_v2.join().unwrap();
+    e_v2.stop();
+
+    let v2_got = aus_v2.lock().unwrap().clone();
+    assert_eq!(v2_got.len(), 2, "direct 0 ms V2 LPCM with pts_us=0 must merge halves into 2 AUs");
+    assert_eq!(v2_got[0].v2_inner_pts_us, Some(0));
+    assert_eq!(v2_got[1].v2_inner_pts_us, Some(21_333));
+    assert!(v2_got[1].pcm_bytes[..2_048].iter().all(|&b| b == 0x22));
+    assert!(v2_got[1].pcm_bytes[2_048..].iter().all(|&b| b == 0x33));
+
+    let (mut e_wfd, stop_wfd, aus_wfd, h_wfd) = spawn_reassembling_lpcm_receiver(false, 0);
+    let chunk_a = vec![0x44u8; 3_840]; // 2 x 1920B (960 samples)
+    let chunk_b = vec![0x55u8; 3_840];
+    e_wfd.push_pcm16(&chunk_a, 48_000, 0).unwrap();
+    e_wfd.push_pcm16(&chunk_b, 48_000, 0).unwrap();
+
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while aus_wfd.lock().unwrap().len() < 4 && Instant::now() < dl2 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    stop_wfd.store(true, std::sync::atomic::Ordering::Release);
+    h_wfd.join().unwrap();
+    e_wfd.stop();
+
+    let wfd_got = aus_wfd.lock().unwrap().clone();
+    assert_eq!(wfd_got.len(), 4);
+    for (idx, exp_pts) in [0u64, 10_000, 20_000, 30_000].into_iter().enumerate() {
+        assert!(
+            wfd_got[idx].pes_pts_us.abs_diff(exp_pts) <= 20,
+            "direct 0 ms WFD LPCM chunk {idx} PTS {} vs {exp_pts}",
+            wfd_got[idx].pes_pts_us
+        );
+    }
+}
+
+#[test]
+fn loopback_f14_aac_eld_and_cross_route_failover_sync_alignment() {
+    // [F14] coverage: AAC-ELD (`stream_type == 0x8C`) synchronized group alignment + independent
+    // primary->backup failover across BOTH the AAC-ELD route and a cross-route V2 LPCM route!
+    use miplay_core::mpeg_ts::AAC_ELD_STREAM_TYPE;
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta, SyncDropReason};
+
+    let spawn_aac_eld = |initial_to: u64| -> (
+        MiPlayStreamEngine,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, u64, Option<u8>)>>>,
+        thread::JoinHandle<()>,
+    ) {
+        let mut eng = MiPlayStreamEngine::new(
+            Ipv4Addr::LOCALHOST,
+            true,
+            AudioCodecPreference::AutoPreferLowLatency,
+            initial_to,
+        );
+        eng.set_aac_eld_supported(true);
+        eng.set_media_encryption_enabled(false);
+        eng.start(0).unwrap();
+        let port = eng.control_port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_rx = std::sync::Arc::clone(&stop);
+        let frames =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64, u64, Option<u8>)>::new()));
+        let frames_rx = std::sync::Arc::clone(&frames);
+        let m3 = "wfd_audio_codecs_v2: 63 3 3\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+
+        let h = thread::spawn(move || {
+            let mut sock = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let _ = read_next_rtsp(&mut sock, &mut buf);
+            sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").unwrap();
+            // OH2P receiver selects V2 AAC-ELD (`wfd_audio_codecs_v2: 2 1`) when host enables AAC-ELD!
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: OH2P-os2-release1.0-hotfix 2.2.5042720\r\n\r\n").unwrap();
+            let _ = read_next_rtsp(&mut sock, &mut buf);
+            let _ = read_next_rtsp(&mut sock, &mut buf);
+            sock.write_all(
+                format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+                    m3.len(),
+                    m3
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let _ = read_next_rtsp(&mut sock, &mut buf);
+            sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n").unwrap();
+            let _ = read_next_rtsp(&mut sock, &mut buf);
+            sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n").unwrap();
+            sock.write_all(b"SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n").unwrap();
+            let setup_ok = read_next_rtsp(&mut sock, &mut buf);
+            let session = setup_ok.get_header("Session").unwrap().split(';').next().unwrap().to_string();
+            sock.write_all(format!("PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {}\r\n\r\n", session).as_bytes()).unwrap();
+            let _ = read_next_rtsp(&mut sock, &mut buf);
+            let to_req = read_next_rtsp(&mut sock, &mut buf);
+            let mut active_to = to_req
+                .get_header("TimeOffset")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            sock.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n").unwrap();
+
+            let mut pmt_pid: Option<u16> = None;
+            let mut audio_pid = 0x1100u16;
+            let mut pmt_stream_type: Option<u8> = None;
+            sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+            let mut tmp = [0u8; 4096];
+            while !stop_rx.load(std::sync::atomic::Ordering::Acquire) {
+                while !buf.is_empty() {
+                    if buf[0] == 0x24 {
+                        if buf.len() < 4 {
+                            break;
+                        }
+                        let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                        if buf.len() < 4 + len {
+                            break;
+                        }
+                        let rtp = &buf[4..4 + len];
+                        if rtp.len() >= 12 {
+                            for pkt in rtp[12..].chunks_exact(188) {
+                                let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                                let pusi = (pkt[1] & 0x40) != 0;
+                                if pid == 0x0000 && pusi {
+                                    let sec = 5 + pkt[4] as usize;
+                                    if sec + 12 <= 188 && pkt[sec] == 0x00 {
+                                        pmt_pid = Some(
+                                            (((pkt[sec + 10] & 0x1F) as u16) << 8)
+                                                | (pkt[sec + 11] as u16),
+                                        );
+                                    }
+                                } else if pmt_pid == Some(pid) && pusi {
+                                    let sec = 5 + pkt[4] as usize;
+                                    if sec + 17 <= 188 && pkt[sec] == 0x02 {
+                                        let prog_info_len = (((pkt[sec + 10] & 0x0F) as usize) << 8)
+                                            | (pkt[sec + 11] as usize);
+                                        let es_off = sec + 12 + prog_info_len;
+                                        if es_off + 5 <= 188 {
+                                            pmt_stream_type = Some(pkt[es_off]);
+                                            audio_pid = (((pkt[es_off + 1] & 0x1F) as u16) << 8)
+                                                | (pkt[es_off + 2] as u16);
+                                        }
+                                    }
+                                } else if pid == audio_pid && pusi {
+                                    let afc = (pkt[3] >> 4) & 0x03;
+                                    let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                                    if off + 16 <= 188 && pkt[off..off + 3] == [0, 0, 1] {
+                                        let pts_90k = decode_wire_pes_pts_90khz(&pkt[off + 9..off + 14]);
+                                        let wire_pts = (pts_90k as u128 * 1_000_000 / 90_000) as u64;
+                                        let hdr_len = pkt[off + 8] as usize;
+                                        let pay = off + 9 + hdr_len;
+                                        let tag = if pay + 8 <= 188 {
+                                            u64::from_be_bytes(pkt[pay..pay + 8].try_into().unwrap())
+                                        } else {
+                                            0
+                                        };
+                                        frames_rx.lock().unwrap().push((
+                                            active_to,
+                                            wire_pts,
+                                            tag,
+                                            pmt_stream_type,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        buf.drain(..4 + len);
+                    } else if let Some((msg, consumed)) = RtspMessage::try_decode(&buf) {
+                        buf.drain(..consumed);
+                        if msg.start_line.starts_with("TIME_OFFSET ") {
+                            if let Some(v) = msg
+                                .get_header("TimeOffset")
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                            {
+                                active_to = v;
+                            }
+                        }
+                        if let Some(cseq) = msg.cseq() {
+                            let _ = sock.write_all(
+                                format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", cseq).as_bytes(),
+                            );
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        wait_until_streaming(&eng);
+        assert_eq!(eng.stats().negotiated_encode_type, AudioEncodeType::AacEld as u32);
+        (eng, stop, frames, h)
+    };
+
+    // Route 1 (AAC-ELD): primary (1) + backup (2); Route 2 (V2 LPCM): primary (3) + backup (4).
+    let (mut eld1, stop_e1, f_e1, h_e1) = spawn_aac_eld(250_000);
+    let (mut eld2, stop_e2, f_e2, h_e2) = spawn_aac_eld(250_000);
+    let (mut lpcm1, rx_l1) = spawn_wire_timeline_engine(true, 250_000);
+    let (mut lpcm2, rx_l2) = spawn_wire_timeline_engine(true, 250_000);
+
+    let max_o = eld1
+        .clock_anchor()
+        .0
+        .max(eld2.clock_anchor().0)
+        .max(lpcm1.clock_anchor().0)
+        .max(lpcm2.clock_anchor().0);
+    let base_cap = max_o + 100_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &eld1, 64_000).unwrap();
+    hub.attach_live(2, 0, &eld2, 64_000).unwrap();
+    hub.attach_live(3, 0, &lpcm1, 64_000).unwrap();
+    hub.attach_live(4, 0, &lpcm2, 64_000).unwrap();
+
+    // Frame 0..2: primary 1 drives AAC-ELD route AND primary 3 drives V2 LPCM route independently!
+    for i in 0..2u64 {
+        let s = i * 512;
+        let meta = SourceFrameMeta {
+            source_epoch: 1,
+            first_sample: s,
+            sample_count: 512,
+            source_rate: 48_000,
+            capture_clock_us: Some(base_cap + i * 10_667),
+        };
+        let eld_au = s.to_be_bytes();
+        let rep_eld = hub.broadcast_live_synced(1, &eld_au, meta, false).unwrap();
+        assert_eq!(rep_eld.delivered, 2);
+        let sup_eld = hub.broadcast_live_synced(2, &eld_au, meta, false).unwrap();
+        assert_eq!(sup_eld.dropped_reason, Some(SyncDropReason::BackupSuppressed));
+
+        let lpcm_au = make_tagged_v2_lpcm_frame(s, 512);
+        let rep_lpcm = hub.broadcast_live_synced(3, &lpcm_au, meta, false).unwrap();
+        assert_eq!(rep_lpcm.delivered, 2);
+        let sup_lpcm = hub.broadcast_live_synced(4, &lpcm_au, meta, false).unwrap();
+        assert_eq!(sup_lpcm.dropped_reason, Some(SyncDropReason::BackupSuppressed));
+    }
+
+    // Fail over BOTH primaries (detach 1 on AAC-ELD route and detach 3 on V2 LPCM route)!
+    hub.take_live_writer(1).unwrap().join().unwrap();
+    hub.take_live_writer(3).unwrap().join().unwrap();
+
+    // Stale overlap on backup 2 and backup 4 rejected; clean takeover at s = 1024 succeeds on BOTH!
+    let stale_meta = SourceFrameMeta {
+        source_epoch: 1,
+        first_sample: 512,
+        sample_count: 512,
+        source_rate: 48_000,
+        capture_clock_us: Some(base_cap + 21_333),
+    };
+    assert_eq!(
+        hub.broadcast_live_synced(2, &512u64.to_be_bytes(), stale_meta, false)
+            .unwrap()
+            .dropped_reason,
+        Some(SyncDropReason::OverlappingOrStaleInterval)
+    );
+    assert_eq!(
+        hub.broadcast_live_synced(4, &make_tagged_v2_lpcm_frame(512, 512), stale_meta, false)
+            .unwrap()
+            .dropped_reason,
+        Some(SyncDropReason::OverlappingOrStaleInterval)
+    );
+
+    let take_meta = SourceFrameMeta {
+        source_epoch: 1,
+        first_sample: 1_024,
+        sample_count: 512,
+        source_rate: 48_000,
+        capture_clock_us: Some(base_cap + 21_333),
+    };
+    assert_eq!(
+        hub.broadcast_live_synced(2, &1_024u64.to_be_bytes(), take_meta, false)
+            .unwrap()
+            .delivered,
+        1
+    );
+    assert_eq!(
+        hub.broadcast_live_synced(4, &make_tagged_v2_lpcm_frame(1_024, 512), take_meta, false)
+            .unwrap()
+            .delivered,
+        1
+    );
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    while f_e2.lock().unwrap().len() < 3 && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    rx_l2.wait_for_frame_count(3);
+
+    hub.stop_all();
+    stop_e1.store(true, std::sync::atomic::Ordering::Release);
+    stop_e2.store(true, std::sync::atomic::Ordering::Release);
+    h_e1.join().unwrap();
+    h_e2.join().unwrap();
+    let _ = rx_l1.stop_and_collect();
+    let (l2_frames, _) = rx_l2.stop_and_collect();
+    eld1.stop();
+    eld2.stop();
+    lpcm1.stop();
+    lpcm2.stop();
+
+    let e2_frames = f_e2.lock().unwrap().clone();
+    assert_eq!(e2_frames.len(), 3);
+    assert_eq!(l2_frames.len(), 3);
+    assert_eq!(e2_frames[0].3, Some(AAC_ELD_STREAM_TYPE));
+    let _ = f_e1.lock().unwrap().len();
+    for idx in 0..3 {
+        assert_eq!(e2_frames[idx].2, l2_frames[idx].source_sample);
+        let d_eld = e2_frames[idx].0 + e2_frames[idx].1;
+        let d_lpcm = l2_frames[idx].wire_time_offset_us + l2_frames[idx].wire_pts_us;
+        assert!(
+            d_eld.abs_diff(d_lpcm) <= 20,
+            "AAC-ELD vs V2 LPCM cross-route failover mismatch at idx={idx}: {d_eld} vs {d_lpcm}"
+        );
+    }
+}
+
+#[test]
+fn loopback_f1_cross_group_reattach_flushes_v2_and_wfd_lpcm_pending_tail() {
+    // [F1] P0 cross-group regression (deterministic wire barrier for BOTH V2 LPCM and standard WFD LPCM):
+    // Detaching an engine with a verified in-pending tail from Group A and attaching it as the
+    // very first member of a brand-new Group B MUST NEVER splice Group A's tail into Group B's
+    // first AU (process-global `attach_token` + unconditional synchronized `clear_lpcm_pending`).
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta};
+
+    let wait_aus = |vec: &std::sync::Mutex<Vec<ReassembledLpcmAu>>, min_n: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while vec.lock().unwrap().len() < min_n && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            vec.lock().unwrap().len() >= min_n,
+            "expected >= {min_n} reassembled AUs, got {}",
+            vec.lock().unwrap().len()
+        );
+    };
+
+    // --- Part 1: V2 LPCM across Group A -> Group B ---
+    let (mut e_v2, stop_v2, aus_v2, h_v2) = spawn_reassembling_lpcm_receiver(true, 250_000);
+    let o_v2 = e_v2.clock_anchor().0;
+    let cap_a = o_v2 + 64_000 - 250_000;
+
+    let mut group_a = MiPlayGroupSession::default();
+    group_a.enable_sync_timeline(250_000);
+    group_a.attach_live(1, 0, &e_v2, 64_000).unwrap();
+    let tok_a = group_a.member_attach_token(1).unwrap();
+
+    // Send 1024 samples [0, 1024) -> AU 0 hits wire; then 1536 samples [1024, 2560) -> AU 1 hits wire,
+    // deterministically proving the 512-sample tail [2048, 2560) IS inside `lpcm_pending`!
+    let a_s0 = make_sample_indexed_pcm(0, 1_024, 0xAAAA);
+    let a_s1024_1536 = make_sample_indexed_pcm(1_024, 1_536, 0xAAAA);
+    group_a
+        .broadcast_live_synced(
+            1,
+            &a_s0,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 0,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(cap_a),
+            },
+            false,
+        )
+        .unwrap();
+    wait_aus(&aus_v2, 1);
+    group_a
+        .broadcast_live_synced(
+            1,
+            &a_s1024_1536,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 1_024,
+                sample_count: 1_536,
+                source_rate: 48_000,
+                capture_clock_us: Some(cap_a + 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    wait_aus(&aus_v2, 2);
+
+    // Detach + join from Group A, then attach SAME engine to brand-new Group B!
+    group_a.take_live_writer(1).unwrap().join().unwrap();
+    group_a.stop_all();
+
+    let mut group_b = MiPlayGroupSession::default();
+    group_b.enable_sync_timeline(250_000);
+    group_b.attach_live(1, 0, &e_v2, 314_000).unwrap();
+    let tok_b = group_b.member_attach_token(1).unwrap();
+    assert_ne!(tok_a, tok_b, "cross-group attach_token MUST be globally distinct");
+
+    let cap_b = o_v2 + 314_000 - 250_000;
+    let b_half1 = make_sample_indexed_pcm(2_560, 512, 0xBBBB);
+    let b_half2 = make_sample_indexed_pcm(3_072, 512, 0xBBBB);
+    group_b
+        .broadcast_live_synced(
+            1,
+            &b_half1,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 2_560,
+                sample_count: 512,
+                source_rate: 48_000,
+                capture_clock_us: Some(cap_b),
+            },
+            false,
+        )
+        .unwrap();
+    group_b
+        .broadcast_live_synced(
+            1,
+            &b_half2,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 3_072,
+                sample_count: 512,
+                source_rate: 48_000,
+                capture_clock_us: Some(cap_b + 10_666),
+            },
+            false,
+        )
+        .unwrap();
+    wait_aus(&aus_v2, 3);
+    let t_b_2560 = group_b.timeline().target_playout_us_for_sample(2_560).unwrap();
+
+    group_b.stop_all();
+    stop_v2.store(true, std::sync::atomic::Ordering::Release);
+    h_v2.join().unwrap();
+    e_v2.stop();
+
+    let v2_got = aus_v2.lock().unwrap().clone();
+    assert_eq!(v2_got.len(), 3, "Group B must emit exactly 1 clean AU from its two 512-sample halves");
+    let b_au = &v2_got[2];
+    assert_eq!(
+        decode_sample_marker(&b_au.pcm_bytes, 0, 0xBBBB),
+        2_560,
+        "Group B first V2 AU must start at 2560 (Group A tail flushed!)"
+    );
+    assert_eq!(
+        decode_sample_marker(&b_au.pcm_bytes, 1_023, 0xBBBB),
+        3_583,
+        "Group B first V2 AU must end at 3583"
+    );
+    assert!((b_au.wire_time_offset_us + b_au.pes_pts_us).abs_diff(t_b_2560) <= 20);
+    assert!((b_au.wire_time_offset_us + b_au.v2_inner_pts_us.unwrap()).abs_diff(t_b_2560) <= 20);
+
+    // --- Part 2: Standard WFD LPCM across Group A -> Group B ---
+    let (mut e_wfd, stop_wfd, aus_wfd, h_wfd) = spawn_reassembling_lpcm_receiver(false, 250_000);
+    let o_wfd = e_wfd.clock_anchor().0;
+    let w_cap_a = o_wfd + 64_000 - 250_000;
+
+    let mut w_group_a = MiPlayGroupSession::default();
+    w_group_a.enable_sync_timeline(250_000);
+    w_group_a.attach_live(1, 0, &e_wfd, 64_000).unwrap();
+    // 1024 samples emits 480+480 (2 wire chunks), deterministically leaving 64-sample tail [960, 1024) in pending!
+    let wa_s0 = make_sample_indexed_pcm(0, 1_024, 0xCCCC);
+    w_group_a
+        .broadcast_live_synced(
+            1,
+            &wa_s0,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 0,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(w_cap_a),
+            },
+            false,
+        )
+        .unwrap();
+    wait_aus(&aus_wfd, 2);
+    w_group_a.take_live_writer(1).unwrap().join().unwrap();
+    w_group_a.stop_all();
+
+    let mut w_group_b = MiPlayGroupSession::default();
+    w_group_b.enable_sync_timeline(250_000);
+    w_group_b.attach_live(1, 0, &e_wfd, 314_000).unwrap();
+    let w_cap_b = o_wfd + 314_000 - 250_000;
+    let wb_s1024 = make_sample_indexed_pcm(1_024, 1_024, 0xDDDD);
+    w_group_b
+        .broadcast_live_synced(
+            1,
+            &wb_s1024,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(w_cap_b),
+            },
+            false,
+        )
+        .unwrap();
+    wait_aus(&aus_wfd, 4);
+    let t_wb_1024 = w_group_b.timeline().target_playout_us_for_sample(1_024).unwrap();
+
+    w_group_b.stop_all();
+    stop_wfd.store(true, std::sync::atomic::Ordering::Release);
+    h_wfd.join().unwrap();
+    e_wfd.stop();
+
+    let wfd_got = aus_wfd.lock().unwrap().clone();
+    assert_eq!(wfd_got.len(), 4);
+    assert_eq!(
+        decode_sample_marker(&wfd_got[2].pcm_bytes, 0, 0xDDDD),
+        1_024,
+        "Group B first WFD LPCM chunk must start at 1024 (Group A 64-sample tail flushed!)"
+    );
+    assert!((wfd_got[2].wire_time_offset_us + wfd_got[2].pes_pts_us).abs_diff(t_wb_1024) <= 20);
+}
+
+#[test]
+fn loopback_f8_synced_lpcm_rejects_legacy_broadcast_live_and_preserves_pes_pts() {
+    // [F8]/[F1] regression: calling legacy `broadcast_live` (no SourceFrameMeta) on a synchronized
+    // LPCM member (BOTH V2 LPCM and standard WFD LPCM) MUST fail with `Err` before mutating any
+    // member/group state, and subsequent `broadcast_live_synced` MUST keep real wire PES PTS
+    // monotonic at exact `T(s)` (never resetting to 0 via `wfd_lpcm_samples_sent`).
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta};
+
+    let wait_aus = |vec: &std::sync::Mutex<Vec<ReassembledLpcmAu>>, min_n: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while vec.lock().unwrap().len() < min_n && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(vec.lock().unwrap().len() >= min_n);
+    };
+
+    let (mut e_v2, stop_v2, aus_v2, h_v2) = spawn_reassembling_lpcm_receiver(true, 250_000);
+    let (mut e_wfd, stop_wfd, aus_wfd, h_wfd) = spawn_reassembling_lpcm_receiver(false, 250_000);
+    let max_o = e_v2.clock_anchor().0.max(e_wfd.clock_anchor().0);
+    let base_cap = max_o + 80_000 - 250_000;
+
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &e_v2, 64_000).unwrap();
+    hub.attach_live(2, 0, &e_wfd, 64_000).unwrap();
+
+    let s0 = make_sample_indexed_pcm(0, 1_024, 0x1234);
+    let m0 = SourceFrameMeta {
+        source_epoch: 1,
+        first_sample: 0,
+        sample_count: 1_024,
+        source_rate: 48_000,
+        capture_clock_us: Some(base_cap),
+    };
+    assert_eq!(hub.broadcast_live_synced(1, &s0, m0, false).unwrap().delivered, 1);
+    assert_eq!(hub.broadcast_live_synced(2, &s0, m0, false).unwrap().delivered, 1);
+    wait_aus(&aus_v2, 1);
+    wait_aus(&aus_wfd, 2);
+
+    let pts1_before = hub.member_next_pts_us(1);
+    let pts2_before = hub.member_next_pts_us(2);
+
+    // Legacy `broadcast_live` on synchronized V2 & WFD LPCM MUST return Err without mutating state!
+    let half = make_sample_indexed_pcm(1_024, 512, 0x9999);
+    assert!(hub.broadcast_live(1, &half, 85_333, 512, false).is_err());
+    assert!(hub.broadcast_live(1, &half, 96_000, 512, true).is_err());
+    assert!(hub.broadcast_live(2, &half, 85_333, 512, false).is_err());
+    assert!(hub.broadcast_live(2, &half, 96_000, 512, true).is_err());
+    assert_eq!(hub.member_next_pts_us(1), pts1_before);
+    assert_eq!(hub.member_next_pts_us(2), pts2_before);
+
+    // Subsequent synced frames MUST emit exact T(1024) on wire (never PTS=0!).
+    let s1 = make_sample_indexed_pcm(1_024, 1_024, 0x5678);
+    let m1 = SourceFrameMeta {
+        source_epoch: 1,
+        first_sample: 1_024,
+        sample_count: 1_024,
+        source_rate: 48_000,
+        capture_clock_us: Some(base_cap + 21_333),
+    };
+    assert_eq!(hub.broadcast_live_synced(1, &s1, m1, false).unwrap().delivered, 1);
+    assert_eq!(hub.broadcast_live_synced(2, &s1, m1, false).unwrap().delivered, 1);
+    wait_aus(&aus_v2, 2);
+    // Contiguous standard WFD LPCM: 1024 + 1024 = 2048 samples -> 480 + 480 + 480 + 480 + 80 = 5 chunks!
+    wait_aus(&aus_wfd, 5);
+    let t_960 = hub.timeline().target_playout_us_for_sample(960).unwrap();
+    let t_1024 = hub.timeline().target_playout_us_for_sample(1_024).unwrap();
+
+    hub.stop_all();
+    stop_v2.store(true, std::sync::atomic::Ordering::Release);
+    stop_wfd.store(true, std::sync::atomic::Ordering::Release);
+    h_v2.join().unwrap();
+    h_wfd.join().unwrap();
+    e_v2.stop();
+    e_wfd.stop();
+
+    let v2_got = aus_v2.lock().unwrap().clone();
+    assert_eq!(v2_got.len(), 2);
+    assert!(v2_got[1].pes_pts_us > v2_got[0].pes_pts_us);
+    assert!((v2_got[1].wire_time_offset_us + v2_got[1].pes_pts_us).abs_diff(t_1024) <= 20);
+    assert!((v2_got[1].wire_time_offset_us + v2_got[1].v2_inner_pts_us.unwrap()).abs_diff(t_1024) <= 20);
+
+    let wfd_got = aus_wfd.lock().unwrap().clone();
+    assert_eq!(wfd_got.len(), 5);
+    for w in wfd_got.windows(2) {
+        assert!(w[1].pes_pts_us > w[0].pes_pts_us, "WFD LPCM PES PTS rewound: {w:?}");
+    }
+    assert!((wfd_got[2].wire_time_offset_us + wfd_got[2].pes_pts_us).abs_diff(t_960) <= 20);
+}
+
+#[test]
+fn loopback_f5_dual_in_flight_play_out_of_order_200_never_overrides_newer_455() {
+    // [F5] dual in-flight PLAY regression (both out-of-order and in-order responses):
+    // 1. Two PLAY(None) requests in flight (CSeq 7 and CSeq 9): receiver replies `9 -> 455` FIRST,
+    //    then late `7 -> 200 OK`. `is_play_rejected()` MUST stay `true`, `wait_for_play_ack` MUST
+    //    reject, and `broadcast_live_synced` MUST suppress media (0 wire frames) until a NEW
+    //    `resume()` (CSeq 11) receives `11 -> 200 OK`!
+    // 2. In-order dual PLAY (CSeq 13 and CSeq 15): `13 -> 200 OK` followed by `15 -> 455` leaves
+    //    `is_play_rejected() == true` and gates media until `17 -> 200 OK`!
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta};
+
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<(u32, &'static str)>();
+    let seen_play_cseqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let seen_play_rx = std::sync::Arc::clone(&seen_play_cseqs);
+    let wire_pts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let wire_pts_rx = std::sync::Arc::clone(&wire_pts);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_rx = std::sync::Arc::clone(&stop);
+
+    // Absolute initial offset (>= 60_000_000) so `resume()` sends offset-less `PLAY(None)`.
+    let abs_o = 1_000_250_001u64;
+    let mut eng = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        false,
+        AudioCodecPreference::AacOnly,
+        abs_o,
+    );
+    eng.start(0).unwrap();
+    let port = eng.control_port();
+    let m3 = "wfd_audio_codecs: AAC 00000001 00\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n";
+
+    let rx_h = thread::spawn(move || {
+        let (mut sock, mut buf, _) = handshake_capturing_initial_time_offset(port, m3);
+        sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut tmp = [0u8; 4096];
+        while !stop_rx.load(std::sync::atomic::Ordering::Acquire) {
+            while let Ok((cseq, status)) = cmd_rx.try_recv() {
+                let resp = format!("RTSP/1.0 {}\r\nCSeq: {}\r\n\r\n", status, cseq);
+                let _ = sock.write_all(resp.as_bytes());
+            }
+            while !buf.is_empty() {
+                if buf[0] == 0x24 {
+                    if buf.len() < 4 {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                    if buf.len() < 4 + len {
+                        break;
+                    }
+                    let rtp = &buf[4..4 + len];
+                    if rtp.len() >= 12 {
+                        for pkt in rtp[12..].chunks_exact(188) {
+                            let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                            let pusi = (pkt[1] & 0x40) != 0;
+                            if pid == 0x1100 && pusi {
+                                let afc = (pkt[3] >> 4) & 0x03;
+                                let off = if afc == 3 { 5 + pkt[4] as usize } else { 4 };
+                                if off + 14 <= 188 && pkt[off..off + 3] == [0, 0, 1] {
+                                    let pts_90k = decode_wire_pes_pts_90khz(&pkt[off + 9..off + 14]);
+                                    wire_pts_rx
+                                        .lock()
+                                        .unwrap()
+                                        .push((pts_90k as u128 * 1_000_000 / 90_000) as u64);
+                                }
+                            }
+                        }
+                    }
+                    buf.drain(..4 + len);
+                } else if let Some((msg, consumed)) = RtspMessage::try_decode(&buf) {
+                    buf.drain(..consumed);
+                    if let Some(cseq) = msg.cseq() {
+                        let body = String::from_utf8_lossy(&msg.body);
+                        if msg.start_line.starts_with("SET_PARAMETER ")
+                            && body.contains("wfd_trigger_method: PLAY")
+                        {
+                            seen_play_rx.lock().unwrap().push(cseq);
+                        } else {
+                            let _ = sock.write_all(
+                                format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", cseq).as_bytes(),
+                            );
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    wait_until_streaming(&eng);
+
+    let wait_plays = |n: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while seen_play_cseqs.lock().unwrap().len() < n && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(seen_play_cseqs.lock().unwrap().len() >= n);
+    };
+    let wait_pts = |n: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while wire_pts.lock().unwrap().len() < n && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wire_pts.lock().unwrap().len() >= n);
+    };
+
+    let base_cap = abs_o + 64_000 - 250_000;
+    let mut hub = MiPlayGroupSession::default();
+    hub.enable_sync_timeline(250_000);
+    hub.attach_live(1, 0, &eng, 64_000).unwrap();
+
+    // Frame 0 hits wire.
+    let au0 = make_tagged_adts_frame(0);
+    assert_eq!(
+        hub.broadcast_live_synced(
+            1,
+            &au0,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 0,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap),
+            },
+            false,
+        )
+        .unwrap()
+        .delivered,
+        1
+    );
+    wait_pts(1);
+
+    // Part 1: Out-of-order dual PLAY (7 & 9 in flight): reply `9 -> 455` FIRST, then late `7 -> 200`!
+    let seq0 = eng.play_ack_seq();
+    eng.pause().unwrap();
+    eng.resume().unwrap(); // PLAY #1 (CSeq 7)
+    eng.pause().unwrap();
+    eng.resume().unwrap(); // PLAY #2 (CSeq 9)
+    wait_plays(2);
+    let (cseq_a, cseq_b) = {
+        let v = seen_play_cseqs.lock().unwrap();
+        (v[0], v[1])
+    };
+    assert!(cseq_b > cseq_a);
+
+    // Reply newer `cseq_b -> 455` first!
+    cmd_tx.send((cseq_b, "455 Method Not Valid")).unwrap();
+    let dl_r = Instant::now() + Duration::from_secs(2);
+    while !eng.is_play_rejected() && Instant::now() < dl_r {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(eng.is_play_rejected());
+
+    // Now reply older `cseq_a -> 200 OK`: MUST NOT clear `is_play_rejected()` or advance `play_ack_seq`!
+    cmd_tx.send((cseq_a, "200 OK")).unwrap();
+    let dl_p = Instant::now() + Duration::from_secs(2);
+    while eng.is_play_pending() && Instant::now() < dl_p {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        eng.is_play_rejected(),
+        "stale PLAY {cseq_a} 200 OK MUST NOT override newer PLAY {cseq_b} 455 rejection"
+    );
+    assert_eq!(eng.play_ack_seq(), seq0);
+    assert!(eng.wait_for_play_ack(seq0, Duration::from_millis(50)).is_err());
+
+    // Media MUST stay suppressed (0 wire frames)!
+    let au1 = make_tagged_adts_frame(1_024);
+    let rep1 = hub
+        .broadcast_live_synced(
+            1,
+            &au1,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep1.delivered, 0);
+    assert_eq!(rep1.suppressed_gated, 1);
+    assert_eq!(wire_pts.lock().unwrap().len(), 1);
+
+    // Fresh `resume()` (CSeq 11) -> `11 -> 200 OK` DOES clear `play_rejected` and resumes media!
+    eng.resume().unwrap();
+    wait_plays(3);
+    let cseq_c = seen_play_cseqs.lock().unwrap()[2];
+    assert!(cseq_c > cseq_b);
+    cmd_tx.send((cseq_c, "200 OK")).unwrap();
+    eng.wait_for_play_ack(seq0, Duration::from_secs(2)).unwrap();
+    assert!(!eng.is_play_rejected());
+
+    let au2 = make_tagged_adts_frame(2_048);
+    assert_eq!(
+        hub.broadcast_live_synced(
+            1,
+            &au2,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 2_048,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 42_666),
+            },
+            false,
+        )
+        .unwrap()
+        .delivered,
+        1
+    );
+    wait_pts(2);
+
+    // Part 2: In-order dual PLAY (`d -> 200`, then `e -> 455`) MUST leave `is_play_rejected == true`!
+    eng.pause().unwrap();
+    eng.resume().unwrap();
+    eng.pause().unwrap();
+    eng.resume().unwrap();
+    wait_plays(5);
+    let (cseq_d, cseq_e) = {
+        let v = seen_play_cseqs.lock().unwrap();
+        (v[3], v[4])
+    };
+    cmd_tx.send((cseq_d, "200 OK")).unwrap();
+    cmd_tx.send((cseq_e, "455 Method Not Valid")).unwrap();
+    let dl_io = Instant::now() + Duration::from_secs(2);
+    while (eng.is_play_pending() || !eng.is_play_rejected()) && Instant::now() < dl_io {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(eng.is_play_rejected());
+    let au3 = make_tagged_adts_frame(3_072);
+    let rep3 = hub
+        .broadcast_live_synced(
+            1,
+            &au3,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 3_072,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 64_000),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(rep3.delivered, 0);
+    assert_eq!(rep3.suppressed_gated, 1);
+
+    // Final `resume()` (`f -> 200`) restores delivery!
+    let seq_before_f = eng.play_ack_seq();
+    eng.resume().unwrap();
+    wait_plays(6);
+    let cseq_f = seen_play_cseqs.lock().unwrap()[5];
+    cmd_tx.send((cseq_f, "200 OK")).unwrap();
+    eng.wait_for_play_ack(seq_before_f, Duration::from_secs(2))
+        .unwrap();
+    assert!(!eng.is_play_rejected());
+    let au4 = make_tagged_adts_frame(4_096);
+    assert_eq!(
+        hub.broadcast_live_synced(
+            1,
+            &au4,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 4_096,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(base_cap + 85_333),
+            },
+            false,
+        )
+        .unwrap()
+        .delivered,
+        1
+    );
+    wait_pts(3);
+
+    hub.stop_all();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    rx_h.join().unwrap();
+    eng.stop();
+}
+
+#[test]
+fn loopback_f9_multi_au_private_lpcm_probe_never_rewinds_public_wire_pts() {
+    // [F9] multi-AU private LPCM probe regression (BOTH V2 LPCM and standard WFD LPCM):
+    // 1. V2 LPCM: public `s=0, n=1024`, then private `s=1024, n=2048` (emits 2 wire AUs at
+    //    `T(1024)-O` and `T(2048)-O`). Subsequent public `s=1024` MUST NOT rewind wire PTS back
+    //    to `T(1024)-O` (it gates cleanly instead), and subsequent public `s=3072` keeps wire PTS
+    //    strictly monotonic!
+    // 2. Standard WFD LPCM: public `s=0, n=480`, then private `s=480, n=960` (emits 2 wire AUs at
+    //    `T(480)-O` and `T(960)-O`). Subsequent public `s=480` MUST NOT rewind wire PTS back to
+    //    `T(480)-O`, and all wire PES PTS remain strictly monotonic!
+    use miplay_core::{MiPlayGroupSession, SourceFrameMeta};
+
+    let wait_aus = |vec: &std::sync::Mutex<Vec<ReassembledLpcmAu>>, min_n: usize| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while vec.lock().unwrap().len() < min_n && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(vec.lock().unwrap().len() >= min_n);
+    };
+
+    // --- V2 LPCM ---
+    let (mut e_v2, stop_v2, aus_v2, h_v2) = spawn_reassembling_lpcm_receiver(true, 250_000);
+    let o_v2 = e_v2.clock_anchor().0;
+    let cap_v2 = o_v2 + 64_000 - 250_000;
+    let mut hub_v2 = MiPlayGroupSession::default();
+    hub_v2.enable_sync_timeline(250_000);
+    hub_v2.attach_live(1, 0, &e_v2, 64_000).unwrap();
+
+    let v2_pub0 = make_sample_indexed_pcm(0, 1_024, 0x1111);
+    assert_eq!(
+        hub_v2
+            .broadcast_live_synced(
+                1,
+                &v2_pub0,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: 0,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(cap_v2),
+                },
+                false,
+            )
+            .unwrap()
+            .delivered,
+        1
+    );
+    wait_aus(&aus_v2, 1);
+
+    // Multi-AU private probe: 2048 samples splits into TWO 1024-sample wire AUs!
+    let v2_priv_2048 = make_sample_indexed_pcm(1_024, 2_048, 0x2222);
+    assert_eq!(
+        hub_v2
+            .broadcast_live_synced(
+                1,
+                &v2_priv_2048,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: 1_024,
+                    sample_count: 2_048,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(cap_v2 + 21_333),
+                },
+                true,
+            )
+            .unwrap()
+            .delivered,
+        1
+    );
+    wait_aus(&aus_v2, 3);
+
+    // Attempting public `s=1024` MUST NOT emit a rewound wire PTS (85_322 < 106_655)!
+    let v2_pub1 = make_sample_indexed_pcm(1_024, 1_024, 0x3333);
+    let rep_v2_rewind = hub_v2
+        .broadcast_live_synced(
+            1,
+            &v2_pub1,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 1_024,
+                sample_count: 1_024,
+                source_rate: 48_000,
+                capture_clock_us: Some(cap_v2 + 21_333),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        rep_v2_rewind.delivered, 0,
+        "public V2 frame after multi-AU private probe must NOT emit rewound wire PTS"
+    );
+    assert_eq!(rep_v2_rewind.suppressed_gated, 1);
+    assert_eq!(rep_v2_rewind.reanchor_plans.len(), 1);
+    // Complete reanchor and emit public `s=2048` -> wire PTS stays strictly monotonic!
+    let plan_v2 = rep_v2_rewind.reanchor_plans[0];
+    e_v2.update_time_offset_us(plan_v2.required_time_offset_us)
+        .unwrap();
+    e_v2.wait_for_time_offset_ack(plan_v2.base_commit_seq, Duration::from_secs(2))
+        .unwrap();
+    hub_v2
+        .confirm_member_reanchor(1, plan_v2.generation, plan_v2.required_time_offset_us)
+        .unwrap();
+    let v2_pub2 = make_sample_indexed_pcm(3_072, 1_024, 0x4444);
+    assert_eq!(
+        hub_v2
+            .broadcast_live_synced(
+                1,
+                &v2_pub2,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: 3_072,
+                    sample_count: 1_024,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(cap_v2 + 64_000),
+                },
+                false,
+            )
+            .unwrap()
+            .delivered,
+        1
+    );
+    wait_aus(&aus_v2, 4);
+
+    hub_v2.stop_all();
+    stop_v2.store(true, std::sync::atomic::Ordering::Release);
+    h_v2.join().unwrap();
+    e_v2.stop();
+
+    let v2_got = aus_v2.lock().unwrap().clone();
+    assert_eq!(v2_got.len(), 4);
+    for w in v2_got.windows(2) {
+        assert!(
+            w[1].pes_pts_us >= w[0].pes_pts_us,
+            "V2 LPCM wire PES PTS rewound after multi-AU private probe: {} -> {}",
+            w[0].pes_pts_us,
+            w[1].pes_pts_us
+        );
+    }
+
+    // --- Standard WFD LPCM ---
+    let (mut e_wfd, stop_wfd, aus_wfd, h_wfd) = spawn_reassembling_lpcm_receiver(false, 250_000);
+    let o_wfd = e_wfd.clock_anchor().0;
+    let cap_wfd = o_wfd + 64_000 - 250_000;
+    let mut hub_wfd = MiPlayGroupSession::default();
+    hub_wfd.enable_sync_timeline(250_000);
+    hub_wfd.attach_live(1, 0, &e_wfd, 64_000).unwrap();
+
+    let wfd_pub0 = make_sample_indexed_pcm(0, 480, 0x5555);
+    assert_eq!(
+        hub_wfd
+            .broadcast_live_synced(
+                1,
+                &wfd_pub0,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: 0,
+                    sample_count: 480,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(cap_wfd),
+                },
+                false,
+            )
+            .unwrap()
+            .delivered,
+        1
+    );
+    wait_aus(&aus_wfd, 1);
+
+    // Multi-AU WFD private probe: 960 samples splits into TWO 480-sample wire AUs!
+    let wfd_priv_960 = make_sample_indexed_pcm(480, 960, 0x6666);
+    assert_eq!(
+        hub_wfd
+            .broadcast_live_synced(
+                1,
+                &wfd_priv_960,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: 480,
+                    sample_count: 960,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(cap_wfd + 10_000),
+                },
+                true,
+            )
+            .unwrap()
+            .delivered,
+        1
+    );
+    wait_aus(&aus_wfd, 3);
+
+    // Attempting public `s=480` MUST NOT emit a rewound wire PTS (`74_000 < 84_000`)!
+    let wfd_pub1 = make_sample_indexed_pcm(480, 480, 0x7777);
+    let rep_wfd_rewind = hub_wfd
+        .broadcast_live_synced(
+            1,
+            &wfd_pub1,
+            SourceFrameMeta {
+                source_epoch: 1,
+                first_sample: 480,
+                sample_count: 480,
+                source_rate: 48_000,
+                capture_clock_us: Some(cap_wfd + 10_000),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        rep_wfd_rewind.delivered, 0,
+        "public WFD frame after multi-AU private probe must NOT emit rewound wire PTS"
+    );
+    assert_eq!(rep_wfd_rewind.suppressed_gated, 1);
+    assert_eq!(rep_wfd_rewind.reanchor_plans.len(), 1);
+    let plan_wfd = rep_wfd_rewind.reanchor_plans[0];
+    e_wfd
+        .update_time_offset_us(plan_wfd.required_time_offset_us)
+        .unwrap();
+    e_wfd
+        .wait_for_time_offset_ack(plan_wfd.base_commit_seq, Duration::from_secs(2))
+        .unwrap();
+    hub_wfd
+        .confirm_member_reanchor(1, plan_wfd.generation, plan_wfd.required_time_offset_us)
+        .unwrap();
+    let wfd_pub2 = make_sample_indexed_pcm(1_440, 480, 0x8888);
+    assert_eq!(
+        hub_wfd
+            .broadcast_live_synced(
+                1,
+                &wfd_pub2,
+                SourceFrameMeta {
+                    source_epoch: 1,
+                    first_sample: 1_440,
+                    sample_count: 480,
+                    source_rate: 48_000,
+                    capture_clock_us: Some(cap_wfd + 30_000),
+                },
+                false,
+            )
+            .unwrap()
+            .delivered,
+        1
+    );
+    wait_aus(&aus_wfd, 4);
+
+    hub_wfd.stop_all();
+    stop_wfd.store(true, std::sync::atomic::Ordering::Release);
+    h_wfd.join().unwrap();
+    e_wfd.stop();
+
+    let wfd_got = aus_wfd.lock().unwrap().clone();
+    assert_eq!(wfd_got.len(), 4);
+    for w in wfd_got.windows(2) {
+        assert!(
+            w[1].pes_pts_us >= w[0].pes_pts_us,
+            "WFD LPCM wire PES PTS rewound after multi-AU private probe: {} -> {}",
+            w[0].pes_pts_us,
+            w[1].pes_pts_us
+        );
+    }
+}

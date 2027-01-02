@@ -232,6 +232,19 @@ pub struct RtspTransition {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTimeOffsetKind {
+    RuntimeTimeOffset,
+    PlayTrigger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingTimeOffsetTx {
+    cseq: u32,
+    offset_us: u64,
+    kind: PendingTimeOffsetKind,
+}
+
 pub struct WfdSourceRtspSession {
     source_addr: Ipv4Addr,
     timer_port: u16,
@@ -243,10 +256,17 @@ pub struct WfdSourceRtspSession {
     source_options_ack: bool,
     receiver_options_seen: bool,
     time_offset_us: Option<u64>,
+    pending_initial_time_offset_us: Option<u64>,
     next_runtime_cseq: u32,
     last_written_runtime_time_offset_cseq: u32,
-    pending_runtime_time_offset_cseq: Option<u32>,
-    pending_runtime_time_offset_us: Option<u64>,
+    pending_time_offset_tx: Option<PendingTimeOffsetTx>,
+    pending_play_cseqs: Vec<u32>,
+    time_offset_ack_count: u64,
+    play_trigger_ack_count: u64,
+    play_trigger_reject_count: u64,
+    play_trigger_offset_reject_count: u64,
+    latest_accepted_play_cseq: u32,
+    latest_rejected_play_cseq: u32,
     phase: RtspPhase,
     negotiated: NegotiatedAudioFormat,
     negotiation_summary: String,
@@ -299,10 +319,17 @@ impl WfdSourceRtspSession {
             source_options_ack: false,
             receiver_options_seen: false,
             time_offset_us: None,
+            pending_initial_time_offset_us: None,
             next_runtime_cseq: 6,
             last_written_runtime_time_offset_cseq: 0,
-            pending_runtime_time_offset_cseq: None,
-            pending_runtime_time_offset_us: None,
+            pending_time_offset_tx: None,
+            pending_play_cseqs: Vec::new(),
+            time_offset_ack_count: 0,
+            play_trigger_ack_count: 0,
+            play_trigger_reject_count: 0,
+            play_trigger_offset_reject_count: 0,
+            latest_accepted_play_cseq: 0,
+            latest_rejected_play_cseq: 0,
             phase: RtspPhase::Created,
             negotiated: NegotiatedAudioFormat::legacy_aac_48k(),
             negotiation_summary: String::new(),
@@ -346,7 +373,99 @@ impl WfdSourceRtspSession {
     }
 
     pub fn runtime_time_offset_pending(&self) -> bool {
-        self.pending_runtime_time_offset_cseq.is_some()
+        self.pending_time_offset_tx.is_some()
+    }
+
+    pub fn play_trigger_pending(&self) -> bool {
+        !self.pending_play_cseqs.is_empty()
+    }
+
+    pub fn play_trigger_time_offset_pending(&self) -> bool {
+        matches!(
+            self.pending_time_offset_tx,
+            Some(PendingTimeOffsetTx { kind: PendingTimeOffsetKind::PlayTrigger, .. })
+        )
+    }
+
+    pub fn pending_runtime_time_offset_cseq(&self) -> Option<u32> {
+        self.pending_time_offset_tx.map(|tx| tx.cseq)
+    }
+
+    pub fn pending_play_trigger_cseq(&self) -> Option<u32> {
+        self.pending_play_cseqs.last().copied()
+    }
+
+    pub fn time_offset_ack_count(&self) -> u64 {
+        self.time_offset_ack_count
+    }
+
+    pub fn play_trigger_ack_count(&self) -> u64 {
+        self.play_trigger_ack_count
+    }
+
+    pub fn play_trigger_reject_count(&self) -> u64 {
+        self.play_trigger_reject_count
+    }
+
+    pub fn play_trigger_offset_reject_count(&self) -> u64 {
+        self.play_trigger_offset_reject_count
+    }
+
+    /// Highest `SET_PARAMETER PLAY` CSeq acknowledged with RTSP `200 OK`.
+    pub fn latest_accepted_play_cseq(&self) -> u32 {
+        self.latest_accepted_play_cseq
+    }
+
+    /// Highest `SET_PARAMETER PLAY` CSeq rejected with a non-200 response (e.g. `455`).
+    pub fn latest_rejected_play_cseq(&self) -> u32 {
+        self.latest_rejected_play_cseq
+    }
+
+    /// True when the newest resolved `SET_PARAMETER PLAY` response was a rejection (so an older
+    /// in-flight PLAY's late `200 OK` can never override a newer PLAY's `455`).
+    pub fn is_latest_play_rejected(&self) -> bool {
+        self.latest_rejected_play_cseq > self.latest_accepted_play_cseq
+    }
+
+    /// Rolls back a prepared runtime `TIME_OFFSET` when zero bytes were written to the socket
+    /// so subsequent retries are not permanently blocked by a dangling pending CSeq.
+    pub fn rollback_runtime_time_offset(&mut self, cseq: u32) -> bool {
+        if matches!(
+            self.pending_time_offset_tx,
+            Some(PendingTimeOffsetTx {
+                cseq: pending,
+                kind: PendingTimeOffsetKind::RuntimeTimeOffset,
+                ..
+            }) if pending == cseq
+        ) {
+            self.pending_time_offset_tx = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rolls back a prepared `SET_PARAMETER PLAY` trigger when zero bytes were written.
+    /// Removes `cseq` from `pending_play_cseqs` and clears `pending_time_offset_tx` ONLY if it is
+    /// a `PlayTrigger` with the same CSeq (never clobbering a `RuntimeTimeOffset` transaction).
+    pub fn rollback_trigger_play(&mut self, cseq: u32) -> bool {
+        let mut rolled_back = false;
+        if let Some(pos) = self.pending_play_cseqs.iter().position(|&c| c == cseq) {
+            self.pending_play_cseqs.remove(pos);
+            rolled_back = true;
+        }
+        if matches!(
+            self.pending_time_offset_tx,
+            Some(PendingTimeOffsetTx {
+                cseq: pending,
+                kind: PendingTimeOffsetKind::PlayTrigger,
+                ..
+            }) if pending == cseq
+        ) {
+            self.pending_time_offset_tx = None;
+            rolled_back = true;
+        }
+        rolled_back
     }
 
     pub fn negotiated_audio_format(&self) -> &NegotiatedAudioFormat {
@@ -402,6 +521,10 @@ impl WfdSourceRtspSession {
 
     pub fn mark_initial_time_offset_sent(&mut self) {
         if self.phase == RtspPhase::AwaitingTimeOffsetAck && !self.wait_initial_time_offset_ack {
+            if let Some(offset) = self.pending_initial_time_offset_us.take() {
+                self.time_offset_us = Some(offset);
+                self.time_offset_ack_count = self.time_offset_ack_count.saturating_add(1);
+            }
             self.phase = RtspPhase::Ready;
         }
     }
@@ -410,29 +533,36 @@ impl WfdSourceRtspSession {
         if self.phase != RtspPhase::Ready {
             return self.reject("runtime TIME_OFFSET requires Ready phase");
         }
-        if self.wait_runtime_time_offset_ack && self.pending_runtime_time_offset_cseq.is_some() {
+        if self.wait_runtime_time_offset_ack && self.pending_time_offset_tx.is_some() {
             return self.reject("runtime TIME_OFFSET acknowledgement already pending");
         }
         let cseq = self.next_runtime_cseq;
         self.next_runtime_cseq += 1;
-        self.pending_runtime_time_offset_cseq = Some(cseq);
-        self.pending_runtime_time_offset_us = Some(offset_us);
+        self.pending_time_offset_tx = Some(PendingTimeOffsetTx {
+            cseq,
+            offset_us,
+            kind: PendingTimeOffsetKind::RuntimeTimeOffset,
+        });
         self.accept(vec![encode_time_offset(cseq, offset_us)], "prepared runtime TIME_OFFSET")
     }
 
     pub fn mark_runtime_time_offset_sent(&mut self) -> RtspTransition {
-        let Some(cseq) = self.pending_runtime_time_offset_cseq else {
+        let Some(tx) = self.pending_time_offset_tx else {
             return self.reject("no pending runtime TIME_OFFSET");
         };
+        if tx.kind != PendingTimeOffsetKind::RuntimeTimeOffset {
+            return self.reject("pending transaction is not a runtime TIME_OFFSET");
+        }
         if self.phase != RtspPhase::Ready {
             return self.reject("runtime TIME_OFFSET requires Ready phase");
         }
         if self.wait_runtime_time_offset_ack {
             return self.accept(vec![], "awaiting runtime TIME_OFFSET ack");
         }
-        self.time_offset_us = self.pending_runtime_time_offset_us.take();
-        self.last_written_runtime_time_offset_cseq = cseq;
-        self.pending_runtime_time_offset_cseq = None;
+        self.time_offset_us = Some(tx.offset_us);
+        self.last_written_runtime_time_offset_cseq = tx.cseq;
+        self.pending_time_offset_tx = None;
+        self.time_offset_ack_count = self.time_offset_ack_count.saturating_add(1);
         self.accept(vec![], "runtime TIME_OFFSET sent")
     }
 
@@ -450,12 +580,40 @@ impl WfdSourceRtspSession {
         if self.phase != RtspPhase::Ready {
             return self.reject("PLAY trigger requires Ready phase");
         }
+        if time_offset_us.is_some()
+            && self.wait_runtime_time_offset_ack
+            && self.pending_time_offset_tx.is_some()
+        {
+            return self.reject("TIME_OFFSET acknowledgement already pending");
+        }
         let cseq = self.next_runtime_cseq;
         self.next_runtime_cseq += 1;
+        if self.wait_runtime_time_offset_ack {
+            // Keep bounded history in case multiple offset-less PLAY triggers are prepared back-to-back.
+            if self.pending_play_cseqs.len() >= 8 {
+                self.pending_play_cseqs.remove(0);
+            }
+            self.pending_play_cseqs.push(cseq);
+        } else {
+            self.play_trigger_ack_count = self.play_trigger_ack_count.saturating_add(1);
+        }
         let body = if let Some(offset) = time_offset_us {
-            self.time_offset_us = Some(offset);
+            // Single in-flight TIME_OFFSET transaction slot: do NOT optimistically overwrite
+            // `self.time_offset_us` before the receiver acknowledges this exact CSeq.
+            if self.wait_runtime_time_offset_ack {
+                self.pending_time_offset_tx = Some(PendingTimeOffsetTx {
+                    cseq,
+                    offset_us: offset,
+                    kind: PendingTimeOffsetKind::PlayTrigger,
+                });
+            } else {
+                self.time_offset_us = Some(offset);
+                self.time_offset_ack_count = self.time_offset_ack_count.saturating_add(1);
+            }
             format!("wfd_trigger_method: PLAY\r\nwfd_timeoffset: {}\r\n", offset)
         } else {
+            // PLAY without wfd_timeoffset tracks `pending_play_cseqs` independently and MUST NOT
+            // clear or collide with any unrelated pending runtime `TIME_OFFSET` slot.
             "wfd_trigger_method: PLAY\r\n".to_string()
         };
         let msg = encode_params_request("SET_PARAMETER", cseq, body.as_bytes());
@@ -648,7 +806,7 @@ impl WfdSourceRtspSession {
             ],
             b"",
         );
-        self.time_offset_us = Some(time_offset_us);
+        self.pending_initial_time_offset_us = Some(time_offset_us);
         let time_offset_req = encode_time_offset(5, time_offset_us);
         self.phase = RtspPhase::AwaitingTimeOffsetAck;
         self.accept(vec![play_resp, time_offset_req], "accepted PLAY and sent TIME_OFFSET")
@@ -657,6 +815,10 @@ impl WfdSourceRtspSession {
     fn on_time_offset_ack(&mut self, msg: &RtspMessage) -> RtspTransition {
         if !is_ok(msg, 5) {
             return self.stop("expected RTSP 200 CSeq 5");
+        }
+        if let Some(offset) = self.pending_initial_time_offset_us.take() {
+            self.time_offset_us = Some(offset);
+            self.time_offset_ack_count = self.time_offset_ack_count.saturating_add(1);
         }
         self.phase = RtspPhase::Ready;
         self.accept(vec![], "RTSP ready")
@@ -675,15 +837,64 @@ impl WfdSourceRtspSession {
                     }
                     return self.accept(vec![], "observed async TIME_OFFSET response");
                 }
-                if self.wait_runtime_time_offset_ack
-                    && self.pending_runtime_time_offset_cseq == Some(cseq)
-                {
-                    if !is_ok(msg, cseq) || !msg.body.is_empty() {
-                        return self.stop("expected empty RTSP 200 runtime TIME_OFFSET ack");
+                if self.wait_runtime_time_offset_ack {
+                    if let Some(tx) = self.pending_time_offset_tx {
+                        if tx.cseq == cseq {
+                            self.pending_time_offset_tx = None;
+                            match tx.kind {
+                                PendingTimeOffsetKind::RuntimeTimeOffset => {
+                                    if !is_ok(msg, cseq) || !msg.body.is_empty() {
+                                        return self.stop(
+                                            "expected empty RTSP 200 runtime TIME_OFFSET ack",
+                                        );
+                                    }
+                                    self.time_offset_us = Some(tx.offset_us);
+                                    self.time_offset_ack_count =
+                                        self.time_offset_ack_count.saturating_add(1);
+                                    return self.accept(vec![], "acknowledged runtime TIME_OFFSET");
+                                }
+                                PendingTimeOffsetKind::PlayTrigger => {
+                                    if let Some(pos) =
+                                        self.pending_play_cseqs.iter().position(|&c| c == cseq)
+                                    {
+                                        self.pending_play_cseqs.remove(pos);
+                                    }
+                                    if is_ok(msg, cseq) {
+                                        self.time_offset_us = Some(tx.offset_us);
+                                        self.time_offset_ack_count =
+                                            self.time_offset_ack_count.saturating_add(1);
+                                        self.play_trigger_ack_count =
+                                            self.play_trigger_ack_count.saturating_add(1);
+                                        self.latest_accepted_play_cseq =
+                                            self.latest_accepted_play_cseq.max(cseq);
+                                        return self.accept(vec![], "acknowledged PLAY trigger");
+                                    }
+                                    self.play_trigger_reject_count =
+                                        self.play_trigger_reject_count.saturating_add(1);
+                                    self.play_trigger_offset_reject_count =
+                                        self.play_trigger_offset_reject_count.saturating_add(1);
+                                    self.latest_rejected_play_cseq =
+                                        self.latest_rejected_play_cseq.max(cseq);
+                                    return self.accept(vec![], "PLAY trigger rejected by receiver");
+                                }
+                            }
+                        }
                     }
-                    self.time_offset_us = self.pending_runtime_time_offset_us.take();
-                    self.pending_runtime_time_offset_cseq = None;
-                    return self.accept(vec![], "acknowledged runtime TIME_OFFSET");
+                    if let Some(pos) = self.pending_play_cseqs.iter().position(|&c| c == cseq) {
+                        self.pending_play_cseqs.remove(pos);
+                        if is_ok(msg, cseq) {
+                            self.play_trigger_ack_count =
+                                self.play_trigger_ack_count.saturating_add(1);
+                            self.latest_accepted_play_cseq =
+                                self.latest_accepted_play_cseq.max(cseq);
+                            return self.accept(vec![], "acknowledged PLAY trigger (no offset)");
+                        }
+                        self.play_trigger_reject_count =
+                            self.play_trigger_reject_count.saturating_add(1);
+                        self.latest_rejected_play_cseq =
+                            self.latest_rejected_play_cseq.max(cseq);
+                        return self.accept(vec![], "PLAY trigger (no offset) rejected by receiver");
+                    }
                 }
             }
             return self.accept(vec![], "ignored async response");
